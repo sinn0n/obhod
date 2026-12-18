@@ -2,7 +2,7 @@
 ; Builds Obhod_setup.exe from `dist/portable/`
 
 #define MyAppName "Obhod"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "sinn0n"
 #define MyAppURL "https://github.com/sinn0n/obhod"
 #define MyAppExeName "obhod-ui.exe"

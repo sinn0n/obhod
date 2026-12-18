@@ -139,3 +139,29 @@ pub fn launch_service_elevated(args: &str) -> Result<String, String> {
         Err("Запрос прав администратора отменён или завершился ошибкой.".to_string())
     }
 }
+
+/// Launches a verified downloaded `Obhod_setup.exe` updater on the interactive desktop.
+pub fn launch_verified_installer(installer_path: &std::path::Path) -> Result<(), String> {
+    let ps_cmd = format!(
+        "Start-Process -FilePath '{}' -Verb RunAs",
+        installer_path.display().to_string().replace('\'', "''")
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err("Запуск установщика обновления был отменён.".to_string())
+    }
+}
+
+/// Opens a URL in the user's default browser.
+pub fn open_url_in_browser(url: &str) {
+    let _ = Command::new("cmd.exe")
+        .args(["/c", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}

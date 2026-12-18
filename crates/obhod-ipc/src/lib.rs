@@ -19,6 +19,8 @@ pub struct AppSettings {
     pub network_strategies: BTreeMap<String, String>,
     /// Run quick smoke check & automatic strategy fallback right after start.
     pub auto_fix_on_start: bool,
+    /// Whether the user has already seen/dismissed the first-run quick guide banner.
+    pub onboarding_completed: bool,
     /// Enabled high-level service profiles.
     pub profiles: ServiceProfiles,
     /// Apex Legends / GameFilter tuning options.
@@ -36,6 +38,7 @@ impl Default for AppSettings {
             strategy_id: "general".to_string(),
             network_strategies: BTreeMap::new(),
             auto_fix_on_start: true,
+            onboarding_completed: false,
             profiles: ServiceProfiles::default(),
             apex: ApexOptions::default(),
             discord: DiscordOptions::default(),
@@ -283,6 +286,17 @@ pub struct ProcessEndpointInfo {
     pub remote_ips: Vec<String>,
 }
 
+/// Structured GitHub release check result used for the in-app update banner and 1-click updater.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseStatus {
+    pub current_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub html_url: String,
+    pub installer_url: Option<String>,
+    pub checksums_url: Option<String>,
+}
+
 /// Integrity verification summary for bundled zapret2 files.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntegrityReport {
@@ -350,5 +364,6 @@ pub enum IpcResponse {
     Pings(Vec<PingSample>),
     UserLists(UserListsSnapshot),
     ProcessEndpoints(Vec<ProcessEndpointInfo>),
+    ReleaseInfo(ReleaseStatus),
     Error { message: String },
 }

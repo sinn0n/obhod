@@ -1,13 +1,8 @@
 <div align="center">
 
-<img src="assets/logo.png" width="136" height="136" alt="Obhod Logo" />
+<img src="assets/banner.png" alt="Obhod — Discord, Apex Legends, YouTube и Google Antigravity из России" width="100%" />
 
-# Obhod
-
-**Discord (чат + голос), Apex Legends, YouTube и Google Antigravity из России**  
-*Полностью бесплатно · Без VPN · Нулевой рост пинга (`+0 мс`) · Всё настроено «из коробки»*
-
-<br/>
+<br/><br/>
 
 <a href="https://github.com/sinn0n/obhod/releases/latest/download/Obhod_setup.exe">
   <img src="assets/download-button.svg" alt="Скачать Obhod для Windows" width="380" />
@@ -18,6 +13,19 @@
 [Портативная версия (.zip, без установки)](https://github.com/sinn0n/obhod/releases/latest/download/Obhod-win64-portable.zip) · [Все релизы и SHA-256](https://github.com/sinn0n/obhod/releases/latest) · [Архитектура](ARCHITECTURE.md) · [История версий](CHANGELOG.md)
 
 </div>
+
+---
+
+## Интерфейс приложения (`v1.1.0`)
+
+<div align="center">
+  <img src="assets/ui-preview.png" alt="Интерфейс Obhod v1.1.0 — Геймерский Дашборд" width="92%" />
+</div>
+
+* **Геймерский дашборд с живым графиком пинга:** все 4 сервиса (**Apex Legends**, **Discord**, **Google Antigravity**, **YouTube**) управляются плавными переключателями, а текущий пинг и статус `Game-Safe Guard` видны сразу на главном экране.
+* **Встроенная пошаговая инструкция (4 шага):** не нужно лезть в документацию — вкладка **«Инструкция (4 шага)»** прямо в приложении проводит через запуск службы, автоподбор под провайдера, проверку пинга и вход в Antigravity.
+* **Уведомления и обновление в 1 клик:** `Obhod` сам проверяет свежие релизы на GitHub, показывает заметную синюю плашку и одной кнопкой скачивает новый `Obhod_setup.exe` с проверкой контрольной суммы **SHA-256**.
+* **Фирменный значок-щит в трее Windows:** при закрытии окно аккуратно сворачивается в трей (потребляет `< 15 МБ ОЗУ`), индикатор на иконке показывает состояние обхода, а обычный клик по щиту мгновенно открывает окно обратно.
 
 ---
 
@@ -79,7 +87,7 @@
 | **Этап 2** | Автоподбор под провайдера, TLS-SNI/STUN пинг, 7-точечная диагностика, автофикс и `Game-Safe Guard` | Готово | `backup/stage-2-autofix` | `v0.2.0-stage2` |
 | **Этап 3** | Контур Antigravity (Windows NRPT, HTTP/2 DoH Smart-DNS, HTTP CONNECT прокси без MITM, совместимость с AI Unlocker) | Готово | `backup/stage-3-antigravity` | `v0.3.0-stage3` |
 | **Этап 4** | Фоновая служба Windows (SCM), Named Pipe IPC, нативное окно `eframe/egui`, иконка в трее и автозапуск | Готово | `backup/stage-4-gui-tray` | `v0.4.0-stage4` |
-| **Этап 5** | Горячие обновления с GitHub + зеркало jsDelivr CDN, установщик `Obhod_setup.exe`, логотип и нулевая настройка | Готово | `backup/stage-5-release` | `v1.0.2` |
+| **Этап 5** | Горячие обновления + 1-клик автообновление программы, геймерский UI (`v1.1.0`), пошаговая инструкция, установщик `Obhod_setup.exe` | Готово | `backup/stage-5-release` | `v1.1.0` |
 
 ---
 
@@ -114,7 +122,7 @@ cd obhod
 ### Сборка релиза (`Obhod_setup.exe` + `Obhod-win64-portable.zip`)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1 -Version 1.0.1
+powershell -ExecutionPolicy Bypass -File .\installer\build-release.ps1 -Version 1.1.0
 ```
 
 Шаблон GitHub Actions CI лежит в [docs/ci.yml.example](docs/ci.yml.example).

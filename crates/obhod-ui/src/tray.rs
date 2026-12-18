@@ -1,5 +1,6 @@
+use image::imageops::FilterType;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icon_64.png");
 
@@ -78,6 +79,22 @@ impl TrayController {
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
+        // Left-click or double-click on the tray icon opens the window immediately
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            match ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => return Some(TrayAction::OpenWindow),
+                _ => {}
+            }
+        }
+
         if let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.id_open {
                 return Some(TrayAction::OpenWindow);
@@ -96,10 +113,12 @@ impl TrayController {
     }
 }
 
-/// Decodes the embedded 64x64 Obhod logo PNG and overlays a crisp bottom-right status badge dot.
+/// Decodes the embedded Obhod logo, resizes cleanly to 32x32 (optimal Windows tray size),
+/// and paints a crisp bottom-right status indicator dot.
 fn build_tray_logo_icon(state: TrayColorState) -> Result<Icon, String> {
     let img = image::load_from_memory(EMBEDDED_LOGO_PNG)
         .map_err(|e| format!("PNG decode: {e}"))?
+        .resize_exact(32, 32, FilterType::Lanczos3)
         .into_rgba8();
     let (w, h) = img.dimensions();
     let mut rgba = img.into_raw();
@@ -110,11 +129,10 @@ fn build_tray_logo_icon(state: TrayColorState) -> Result<Icon, String> {
         TrayColorState::Off => (148u8, 163u8, 184u8),
     };
 
-    // Draw a crisp status dot in the bottom-right corner
     let cx = (w as f32) * 0.78;
     let cy = (h as f32) * 0.78;
-    let r_outer = (w as f32) * 0.21;
-    let r_inner = (w as f32) * 0.15;
+    let r_outer = (w as f32) * 0.23;
+    let r_inner = (w as f32) * 0.16;
 
     for y in 0..h {
         for x in 0..w {
@@ -128,9 +146,9 @@ fn build_tray_logo_icon(state: TrayColorState) -> Result<Icon, String> {
                 rgba[idx + 2] = db;
                 rgba[idx + 3] = 255;
             } else if dist <= r_outer {
-                rgba[idx] = 15;
-                rgba[idx + 1] = 23;
-                rgba[idx + 2] = 42;
+                rgba[idx] = 7;
+                rgba[idx + 1] = 12;
+                rgba[idx + 2] = 24;
                 rgba[idx + 3] = 255;
             }
         }
@@ -139,7 +157,7 @@ fn build_tray_logo_icon(state: TrayColorState) -> Result<Icon, String> {
     Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
 }
 
-/// Builds an `egui::IconData` for the native Windows titlebar and taskbar icon.
+/// Builds a crisp 64x64 `egui::IconData` for the Windows taskbar & window titlebar.
 pub fn build_window_icon() -> Option<eframe::egui::IconData> {
     let img = image::load_from_memory(EMBEDDED_LOGO_PNG).ok()?.into_rgba8();
     let (width, height) = img.dimensions();

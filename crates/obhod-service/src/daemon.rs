@@ -282,14 +282,7 @@ impl ServiceDaemon {
             },
             IpcRequest::CheckUpdates => {
                 match check_latest_release(&self.paths, env!("CARGO_PKG_VERSION")) {
-                    Ok(rep) if rep.update_available => IpcResponse::Message(format!(
-                        "Доступно обновление {} (текущая {}): {}",
-                        rep.latest_tag, rep.current_version, rep.html_url
-                    )),
-                    Ok(rep) => IpcResponse::Message(format!(
-                        "У вас актуальная версия ({}, последний релиз: {}).",
-                        rep.current_version, rep.latest_tag
-                    )),
+                    Ok(rep) => IpcResponse::ReleaseInfo(rep),
                     Err(e) => IpcResponse::Error {
                         message: e.to_string(),
                     },

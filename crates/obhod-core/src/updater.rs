@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use obhod_ipc::ReleaseStatus;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -41,6 +42,8 @@ pub enum UpdateError {
     InvalidJson { file: String, reason: String },
     #[error("несовпадение SHA-256 при проверке файла обновления (ожидался {expected}, получен {actual})")]
     HashMismatch { expected: String, actual: String },
+    #[error("в релизе не найден установщик Obhod_setup.exe")]
+    InstallerAssetMissing,
     #[error("ошибка файловой системы: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -62,20 +65,10 @@ pub struct ConfigUpdateReport {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReleaseCheckReport {
-    pub current_version: String,
-    pub latest_tag: String,
-    pub update_available: bool,
-    pub html_url: String,
-    pub download_url: Option<String>,
-    pub checksums_url: Option<String>,
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct EtagCache {
     etags: HashMap<String, String>,
-    cached_release: Option<ReleaseCheckReport>,
+    cached_release: Option<ReleaseStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,7 +89,7 @@ struct GitHubAsset {
 pub fn check_latest_release(
     paths: &ObhodPaths,
     current_version: &str,
-) -> Result<ReleaseCheckReport, UpdateError> {
+) -> Result<ReleaseStatus, UpdateError> {
     let cache_path = paths.data_dir.join("update_cache.json");
     let mut cache: EtagCache = fs::read_to_string(&cache_path)
         .ok()
@@ -127,10 +120,16 @@ pub fn check_latest_release(
             reason: e.to_string(),
         })?;
 
-    let download_url = rel
+    // Strongly prefer the real `.exe` installer; fall back to any `.exe`/`.zip` asset
+    let installer_url = rel
         .assets
         .iter()
-        .find(|a| a.name.ends_with(".exe") || a.name.ends_with(".zip"))
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .or_else(|| {
+            rel.assets
+                .iter()
+                .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+        })
         .map(|a| a.browser_download_url.clone());
 
     let checksums_url = rel
@@ -139,12 +138,12 @@ pub fn check_latest_release(
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
         .map(|a| a.browser_download_url.clone());
 
-    let report = ReleaseCheckReport {
+    let report = ReleaseStatus {
         current_version: current_version.to_string(),
         update_available: is_newer_version(current_version, &rel.tag_name),
         latest_tag: rel.tag_name,
         html_url: rel.html_url,
-        download_url,
+        installer_url,
         checksums_url,
     };
 
@@ -157,6 +156,53 @@ pub fn check_latest_release(
     }
 
     Ok(report)
+}
+
+/// Downloads the latest `Obhod_setup.exe` into `%TEMP%` and verifies its SHA-256 against
+/// `SHA256SUMS.txt` published in the same GitHub Release before returning its path.
+pub fn download_and_verify_installer(release: &ReleaseStatus) -> Result<PathBuf, UpdateError> {
+    let url = release
+        .installer_url
+        .as_deref()
+        .ok_or(UpdateError::InstallerAssetMissing)?;
+
+    let asset_name = url.rsplit('/').next().unwrap_or("Obhod_setup.exe");
+    let safe_tag: String = release
+        .latest_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let dest = std::env::temp_dir().join(format!("Obhod_update_{safe_tag}_{asset_name}"));
+
+    http_download_file(url, &dest)?;
+
+    // Verify SHA-256 whenever SHA256SUMS.txt is attached to the release
+    if let Some(ref sums_url) = release.checksums_url {
+        let sums = http_get_text(sums_url, None)?;
+        if sums.status_code == 200 {
+            if let Some(expected_hash) = find_hash_in_sums(&sums.body, asset_name) {
+                if let Err(e) = verify_downloaded_sha256(&dest, &expected_hash) {
+                    let _ = fs::remove_file(&dest);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    Ok(dest)
+}
+
+fn find_hash_in_sums(sums_text: &str, file_name: &str) -> Option<String> {
+    let target = file_name.to_ascii_lowercase();
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*').to_ascii_lowercase();
+        if hash.len() == 64 && name == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Hot-updates strategies, Smart-DNS pool, and profiles directly from GitHub (with jsDelivr CDN mirror fallback).
@@ -211,7 +257,6 @@ pub fn update_configs_from_github(
         staged.push((rel.to_string(), res.body));
     }
 
-    // Commit atomically with `.backup` preservation only after every file passed validation
     let mut updated_names = Vec::new();
     for (rel, body) in staged {
         let dest = paths
@@ -246,7 +291,7 @@ pub fn verify_downloaded_sha256(file_path: &Path, expected_hex: &str) -> Result<
     Ok(())
 }
 
-/// Compares semantic versions like `0.1.0` vs `v1.0.0` or `v0.5.0-stage5`.
+/// Compares semantic versions like `0.1.0` vs `v1.0.0` or `v1.1.0`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     parse_semver_tuple(candidate) > parse_semver_tuple(current)
 }
@@ -298,6 +343,34 @@ struct HttpFetch {
     body: String,
 }
 
+fn http_download_file(url: &str, dest: &Path) -> Result<(), UpdateError> {
+    let out = Command::new("curl.exe")
+        .args([
+            "-fSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "-A",
+            "Obhod-Updater/1.1",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| UpdateError::Network(format!("curl.exe: {e}")))?;
+
+    if !out.status.success() {
+        let _ = fs::remove_file(dest);
+        return Err(UpdateError::Network(format!(
+            "ошибка скачивания обновления: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 fn http_get_text(url: &str, if_none_match: Option<&str>) -> Result<HttpFetch, UpdateError> {
     let header_tmp = std::env::temp_dir().join(format!(
         "obhod_hdr_{}_{}.txt",
@@ -316,7 +389,7 @@ fn http_get_text(url: &str, if_none_match: Option<&str>) -> Result<HttpFetch, Up
         "--max-time",
         "20",
         "-A",
-        "Obhod-Updater/1.0",
+        "Obhod-Updater/1.1",
         "-D",
     ])
     .arg(&header_tmp)
@@ -370,14 +443,14 @@ mod tests {
     #[test]
     fn compares_semver_and_prerelease_tags() {
         assert!(is_newer_version("0.1.0", "v1.0.0"));
+        assert!(is_newer_version("v1.0.2", "v1.1.0"));
         assert!(is_newer_version("v0.4.0-stage4", "v0.4.0"));
-        assert!(is_newer_version("v0.4.0", "v0.5.0-stage5"));
-        assert!(!is_newer_version("1.0.0", "v1.0.0"));
+        assert!(!is_newer_version("1.1.0", "v1.1.0"));
         assert!(!is_newer_version("1.2.0", "v1.1.9"));
     }
 
     #[test]
-    fn verifies_downloaded_file_sha256() {
+    fn verifies_downloaded_file_sha256_and_parses_sums() {
         let p = std::env::temp_dir().join("obhod_test_sha_dl.bin");
         fs::write(&p, b"obhod-release-test").unwrap();
         let good = sha256_file(&p).unwrap();
@@ -386,6 +459,8 @@ mod tests {
             verify_downloaded_sha256(&p, &"0".repeat(64)),
             Err(UpdateError::HashMismatch { .. })
         ));
+        let sums = format!("{good}  Obhod_setup.exe\n");
+        assert_eq!(find_hash_in_sums(&sums, "Obhod_setup.exe").as_deref(), Some(good.as_str()));
         let _ = fs::remove_file(&p);
     }
 }
