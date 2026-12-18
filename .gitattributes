@@ -1,0 +1,25 @@
+# Default text normalization
+* text=auto
+
+# Source and config files: LF
+*.rs text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Windows scripts and installers: CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.iss text eol=crlf
+
+# Preserve exact byte hashes for bundled zapret2 binaries, blobs, and Lua scripts
+bundle/zapret/** -text
+*.exe binary
+*.dll binary
+*.sys binary
+*.bin binary
+*.ico binary
+*.png binary

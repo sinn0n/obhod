@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "backup/**"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+
+      - name: Verify bundled zapret2 SHA-256 and strategies
+        run: cargo run -p obhod-service -- verify

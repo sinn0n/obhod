@@ -1,0 +1,26 @@
+{
+  "id": "apex",
+  "name": "Apex Legends (EA / Respawn / Cloudflare / AWS)",
+  "domains": [
+    "ea.com",
+    "origin.com",
+    "respawn.com",
+    "stryder.respawn.com",
+    "r5prod.stryder.respawn.com",
+    "gosredirector.ea.com",
+    "accounts.ea.com",
+    "gateway.ea.com",
+    "river.data.ea.com",
+    "pin-river.data.ea.com",
+    "sdk.split.io",
+    "cloudflare.com"
+  ],
+  "domain_list_files": [],
+  "ipset_cidrs": [],
+  "ipset_list_files": [
+    "ipset-all.txt.backup"
+  ],
+  "hosts_files": [],
+  "exclude_domains": [],
+  "exclude_ips": []
+}

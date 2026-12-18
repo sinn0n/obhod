@@ -1,0 +1,19 @@
+{
+  "id": "youtube",
+  "name": "YouTube",
+  "domains": [
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com"
+  ],
+  "domain_list_files": [
+    "list-google.txt"
+  ],
+  "ipset_cidrs": [],
+  "ipset_list_files": [],
+  "hosts_files": [],
+  "exclude_domains": [],
+  "exclude_ips": []
+}

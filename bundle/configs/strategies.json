@@ -1,0 +1,558 @@
+{
+  "version": 1,
+  "strategies": [
+    {
+      "id": "general",
+      "name": "General (Multisplit)",
+      "description": "Базовая лёгкая стратегия multisplit + seqovl без тяжёлых фейков",
+      "priority": 1,
+      "blobs": [],
+      "domain_quic": [
+        "fake:blob=quic_google:repeats=6"
+      ],
+      "discord_voice": [
+        "fake:blob=ACTIVE_DISCORD:repeats=6"
+      ],
+      "discord_media": [
+        "multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"
+      ],
+      "youtube": [
+        "multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero"
+      ],
+      "domain_tls": [
+        {
+          "payload": "tls_client_hello,http_req",
+          "actions": [
+            "multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda"
+          ]
+        }
+      ],
+      "ip_quic": [
+        "fake:blob=quic_google:repeats=6"
+      ],
+      "ip_tls": [
+        {
+          "payload": "tls_client_hello,http_req",
+          "actions": [
+            "multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda"
+          ]
+        }
+      ],
+      "game_tcp": {
+        "out_range": "-n3",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda:payload=all"
+            ]
+          }
+        ]
+      },
+      "game_udp": {
+        "out_range": "-n2",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "fake:blob=ACTIVE_GAME:repeats=12:payload=all"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "alt",
+      "name": "ALT (FakedSplit)",
+      "description": "Универсальная стратегия с fake + fakedsplit через TCP timestamps",
+      "priority": 2,
+      "blobs": [],
+      "domain_quic": [
+        "fake:blob=quic_google2:repeats=4",
+        "fake:blob=quic_google3:repeats=1",
+        "send:repeats=1:dir=out"
+      ],
+      "discord_voice": [
+        "fake:blob=ACTIVE_DISCORD:repeats=6",
+        "fake:blob=quic_google2:repeats=3"
+      ],
+      "discord_media": [
+        "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=5",
+        "fakedsplit:pos=1,sld+1,midsld+1:tcp_ts=-600000:nofake4:ip_id=zero:repeats=5"
+      ],
+      "youtube": [
+        "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_ts=-600000:ip_id=zero:repeats=6",
+        "fakedsplit:pos=1,sld+1,midsld+1:tcp_ts=-600000:seqovl=620:nofake4:ip_id=zero:repeats=5"
+      ],
+      "domain_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=stun2:tcp_ts=-600000:repeats=6",
+            "fake:blob=tls_google2:tcp_ts=-600000:repeats=6",
+            "fakedsplit:tcp_ts=-600000:repeats=6"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=6",
+            "fakedsplit:tcp_ts=-600000:repeats=6"
+          ]
+        }
+      ],
+      "ip_quic": [
+        "fake:blob=quic_google:repeats=6"
+      ],
+      "ip_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=stun2:tcp_ts=-600000:repeats=6",
+            "fake:blob=tls_google2:tcp_ts=-600000:repeats=6",
+            "fakedsplit:tcp_ts=-600000:repeats=6"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=6",
+            "fakedsplit:tcp_ts=-600000:repeats=6"
+          ]
+        }
+      ],
+      "game_tcp": {
+        "out_range": "-n4",
+        "blocks": [
+          {
+            "payload": "tls_client_hello",
+            "actions": [
+              "fake:blob=stun2:tcp_ts=-600000:repeats=6",
+              "fake:blob=tls_google2:tcp_ts=-600000:repeats=6",
+              "fakedsplit:tcp_ts=-600000:repeats=6"
+            ]
+          },
+          {
+            "payload": "http_req",
+            "actions": [
+              "fake:blob=tls_sferum:tcp_ts=-600000:repeats=6",
+              "fakedsplit:tcp_ts=-600000:repeats=6"
+            ]
+          },
+          {
+            "payload": "unknown",
+            "actions": [
+              "fake:blob=stun2:tcp_ts=-600000:repeats=6:payload=all",
+              "fake:blob=tls_google2:tcp_ts=-600000:repeats=6:payload=all",
+              "fakedsplit:tcp_ts=-600000:repeats=6:payload=all"
+            ]
+          }
+        ]
+      },
+      "game_udp": {
+        "out_range": "-n3",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "fake:blob=ACTIVE_GAME:repeats=12:payload=all"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "alt4",
+      "name": "ALT4 (BadSeq + Multisplit)",
+      "description": "Популярная стратегия для Ростелеком / МТС / Дом.ру (tcp_seq/ack + multisplit)",
+      "priority": 3,
+      "blobs": [
+        "zero4:0x00000000"
+      ],
+      "domain_quic": [
+        "fake:blob=quic_google2:repeats=2",
+        "fake:blob=quic_google3:repeats=1",
+        "udplen:increment=32:min=1200:max=1300"
+      ],
+      "discord_voice": [
+        "fake:blob=ACTIVE_DISCORD:repeats=6"
+      ],
+      "discord_media": [
+        "fake:blob=tls_google:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+        "multisplit"
+      ],
+      "youtube": [
+        "fake:blob=zero4:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=11",
+        "fake:blob=tls_google3:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:ip_id=zero:repeats=6",
+        "multisplit:pos=1,sld,sld+3,endhost-1:seqovl=600:seqovl_pattern=tls_google3:ip_id=zero"
+      ],
+      "domain_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=stun:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "fake:blob=tls_google:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "multisplit"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "multisplit"
+          ]
+        }
+      ],
+      "ip_quic": [
+        "fake:blob=quic_google:repeats=6"
+      ],
+      "ip_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=stun:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "fake:blob=tls_google:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "multisplit"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+            "multisplit"
+          ]
+        }
+      ],
+      "game_tcp": {
+        "out_range": "-n3",
+        "blocks": [
+          {
+            "payload": "tls_client_hello",
+            "actions": [
+              "fake:blob=stun:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+              "fake:blob=tls_google:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+              "multisplit"
+            ]
+          },
+          {
+            "payload": "http_req",
+            "actions": [
+              "fake:blob=tls_sferum:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6",
+              "multisplit"
+            ]
+          },
+          {
+            "payload": "unknown",
+            "actions": [
+              "fake:blob=stun:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6:payload=all",
+              "fake:blob=tls_google:tcp_seq=1000:tcp_ack=-66000:tcp_ts_up:repeats=6:payload=all",
+              "multisplit:payload=all"
+            ]
+          }
+        ]
+      },
+      "game_udp": {
+        "out_range": "-n2",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "fake:blob=ACTIVE_GAME:repeats=10:payload=all"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "alt11",
+      "name": "ALT11 (Sferum SeqOvl)",
+      "description": "Часто рекомендуемая стратегия для Apex Legends + Discord (fake sferum + seqovl)",
+      "priority": 4,
+      "blobs": [
+        "zero4:0x00000000"
+      ],
+      "domain_quic": [
+        "fake:blob=quic_google2:repeats=4",
+        "fake:blob=quic_google3:repeats=1",
+        "udplen:increment=32:min=1200:max=1300"
+      ],
+      "discord_voice": [
+        "fake:blob=ACTIVE_DISCORD:repeats=6"
+      ],
+      "discord_media": [
+        "fake:blob=tls_google:tcp_ts=-600000:repeats=8",
+        "multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google"
+      ],
+      "youtube": [
+        "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=7",
+        "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=6",
+        "multisplit:pos=sld,sld+3,endhost-1:seqovl=600:seqovl_pattern=tls_google3:ip_id=zero"
+      ],
+      "domain_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=stun2:tcp_ts=-600000:repeats=8",
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+            "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+            "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+          ]
+        }
+      ],
+      "ip_quic": [
+        "fake:blob=quic_google:repeats=11"
+      ],
+      "ip_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=stun2:tcp_ts=-600000:repeats=8",
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+            "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+            "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+          ]
+        }
+      ],
+      "game_tcp": {
+        "out_range": "-n4",
+        "blocks": [
+          {
+            "payload": "tls_client_hello",
+            "actions": [
+              "fake:blob=stun2:tcp_ts=-600000:repeats=8",
+              "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+              "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+            ]
+          },
+          {
+            "payload": "http_req",
+            "actions": [
+              "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8",
+              "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum"
+            ]
+          },
+          {
+            "payload": "unknown",
+            "actions": [
+              "fake:blob=stun2:tcp_ts=-600000:repeats=8:payload=all",
+              "fake:blob=tls_sferum:tcp_ts=-600000:repeats=8:payload=all",
+              "multisplit:pos=1:seqovl=661:seqovl_pattern=tls_sferum:payload=all"
+            ]
+          }
+        ]
+      },
+      "game_udp": {
+        "out_range": "-n4",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "fake:blob=ACTIVE_GAME:repeats=10:payload=all"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "fake-tls-auto",
+      "name": "FAKE TLS AUTO",
+      "description": "Агрессивная стратегия fake_default_tls + multidisorder для жёстких ТСПУ",
+      "priority": 5,
+      "blobs": [
+        "zero4:0x00000000"
+      ],
+      "domain_quic": [
+        "fake:blob=quic_google2:repeats=2",
+        "fake:blob=quic_google3:repeats=1",
+        "udplen:increment=32:pattern=zero4:min=1200:max=1300"
+      ],
+      "discord_voice": [
+        "fake:blob=ACTIVE_DISCORD:repeats=6",
+        "fake:blob=quic_google2:repeats=3"
+      ],
+      "discord_media": [
+        "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+        "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+        "multidisorder:pos=1,midsld"
+      ],
+      "youtube": [
+        "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=11",
+        "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=11",
+        "multidisorder:pos=1,midsld:ip_id=zero"
+      ],
+      "domain_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "multidisorder:pos=1,midsld"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "multidisorder:pos=1,midsld"
+          ]
+        }
+      ],
+      "ip_quic": [
+        "fake:blob=quic_google:repeats=11"
+      ],
+      "ip_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "multidisorder:pos=1,midsld"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+            "multidisorder:pos=1,midsld"
+          ]
+        }
+      ],
+      "game_tcp": {
+        "out_range": "-n4",
+        "blocks": [
+          {
+            "payload": "tls_client_hello",
+            "actions": [
+              "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+              "fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+              "multidisorder:pos=1,midsld"
+            ]
+          },
+          {
+            "payload": "http_req",
+            "actions": [
+              "fake:blob=tls_sferum:tcp_seq=-10000:tcp_ack=-66000:repeats=11",
+              "multidisorder:pos=1,midsld"
+            ]
+          },
+          {
+            "payload": "unknown",
+            "actions": [
+              "fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:repeats=11:payload=all",
+              "fake:blob=tls_sferum:tls_mod=rnd,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:repeats=11:payload=all",
+              "multidisorder:pos=1,midsld:payload=all"
+            ]
+          }
+        ]
+      },
+      "game_udp": {
+        "out_range": "-n2",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "fake:blob=ACTIVE_GAME:repeats=10:payload=all"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "simple-fake",
+      "name": "SIMPLE FAKE",
+      "description": "Простой минимальный fake + hostfakesplit с TCP timestamps",
+      "priority": 6,
+      "blobs": [],
+      "domain_quic": [
+        "fake:blob=quic_google:repeats=6"
+      ],
+      "discord_voice": [
+        "fake:blob=ACTIVE_DISCORD:repeats=6"
+      ],
+      "discord_media": [
+        "fake:blob=tls_google:tcp_ts=-600000:repeats=6"
+      ],
+      "youtube": [
+        "hostfakesplit:host=www.google.com:tcp_ts=-600000:ip_id=zero"
+      ],
+      "domain_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=tls_google:tcp_ts=-600000:repeats=6"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=6"
+          ]
+        }
+      ],
+      "ip_quic": [
+        "fake:blob=quic_google:repeats=6"
+      ],
+      "ip_tls": [
+        {
+          "payload": "tls_client_hello",
+          "actions": [
+            "fake:blob=tls_google:tcp_ts=-600000:repeats=6"
+          ]
+        },
+        {
+          "payload": "http_req",
+          "actions": [
+            "fake:blob=tls_sferum:tcp_ts=-600000:repeats=6"
+          ]
+        }
+      ],
+      "game_tcp": {
+        "out_range": "-n4",
+        "blocks": [
+          {
+            "payload": "tls_client_hello",
+            "actions": [
+              "fake:blob=tls_google:tcp_ts=-600000:repeats=6"
+            ]
+          },
+          {
+            "payload": "http_req",
+            "actions": [
+              "fake:blob=tls_sferum:tcp_ts=-600000:repeats=6"
+            ]
+          },
+          {
+            "payload": "unknown",
+            "actions": [
+              "fake:blob=stun2:tcp_ts=-600000:repeats=6:payload=all",
+              "fake:blob=tls_google:tcp_ts=-600000:repeats=6:payload=all"
+            ]
+          }
+        ]
+      },
+      "game_udp": {
+        "out_range": "-n3",
+        "blocks": [
+          {
+            "payload": "all",
+            "actions": [
+              "fake:blob=ACTIVE_GAME:repeats=12:payload=all"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

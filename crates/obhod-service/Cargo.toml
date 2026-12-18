@@ -1,0 +1,16 @@
+[package]
+name = "obhod-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+obhod-core = { path = "../obhod-core" }
+obhod-ipc = { path = "../obhod-ipc" }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-sys.workspace = true

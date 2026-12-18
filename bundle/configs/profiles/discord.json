@@ -1,0 +1,27 @@
+{
+  "id": "discord",
+  "name": "Discord (Чат + Голос)",
+  "domains": [
+    "discord.com",
+    "discord.gg",
+    "discord.media",
+    "discord.app",
+    "discordapp.com",
+    "discordapp.net",
+    "discordcdn.com",
+    "gateway.discord.gg",
+    "updates.discord.com",
+    "media.discordapp.net",
+    "cdn.discordapp.com"
+  ],
+  "domain_list_files": [
+    "list-general.txt"
+  ],
+  "ipset_cidrs": [],
+  "ipset_list_files": [],
+  "hosts_files": [
+    "hosts-discord.txt"
+  ],
+  "exclude_domains": [],
+  "exclude_ips": []
+}
