@@ -10,7 +10,7 @@ use obhod_core::diagnostics::{
     run_diagnostics, save_user_lists,
 };
 use obhod_core::hosts::{has_managed_block, remove_hosts_block, system_hosts_path};
-use obhod_core::netif::current_network_context;
+use obhod_core::netif::{current_network_context, NetworkContext};
 use obhod_core::nrpt::remove_nrpt_rules;
 use obhod_core::paths::ObhodPaths;
 use obhod_core::ping::measure_standard_pings;
@@ -36,6 +36,8 @@ struct RuntimeState {
     last_autofix_summary: Option<String>,
     last_network_fp: String,
     deferred_strategy_switch: Option<String>,
+    cached_net_ctx: (Instant, NetworkContext),
+    cached_tcp_ts: (Instant, Option<bool>),
 }
 
 /// Thread-safe daemon orchestrator shared between Named Pipe IPC, Windows SCM, and background watchdog.
@@ -49,7 +51,10 @@ pub struct ServiceDaemon {
 impl ServiceDaemon {
     pub fn new(paths: ObhodPaths) -> Self {
         let settings = load_settings(&paths).unwrap_or_default();
-        let fp = current_network_context().fingerprint;
+        let net_ctx = current_network_context();
+        let fp = net_ctx.fingerprint.clone();
+        let tcp_ts = check_tcp_timestamps();
+        let now = Instant::now();
         Self {
             paths: Arc::new(paths),
             state: Arc::new(Mutex::new(RuntimeState {
@@ -60,6 +65,8 @@ impl ServiceDaemon {
                 last_autofix_summary: None,
                 last_network_fp: fp,
                 deferred_strategy_switch: None,
+                cached_net_ctx: (now, net_ctx),
+                cached_tcp_ts: (now, tcp_ts),
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -360,10 +367,34 @@ impl ServiceDaemon {
         let pids = find_winws_pids();
         let driver = query_windivert_state();
         let hosts_applied = has_managed_block(&system_hosts_path()).unwrap_or(false);
-        let tcp_ts = check_tcp_timestamps();
         let elevated = is_elevated();
-        let net_ctx = current_network_context();
         let apex_running = is_apex_running();
+
+        // Reuse cached network context & TCP timestamps for 15s to avoid spawning ipconfig/netsh every few seconds.
+        let (net_ctx, tcp_ts) = {
+            let need_refresh = self
+                .state
+                .lock()
+                .map(|st| {
+                    st.cached_net_ctx.0.elapsed() >= Duration::from_secs(15)
+                        || st.cached_tcp_ts.0.elapsed() >= Duration::from_secs(60)
+                })
+                .unwrap_or(true);
+            if need_refresh {
+                let fresh_net = current_network_context();
+                let fresh_ts = check_tcp_timestamps();
+                let now = Instant::now();
+                if let Ok(mut st) = self.state.lock() {
+                    st.cached_net_ctx = (now, fresh_net.clone());
+                    st.cached_tcp_ts = (now, fresh_ts);
+                }
+                (fresh_net, fresh_ts)
+            } else if let Ok(st) = self.state.lock() {
+                (st.cached_net_ctx.1.clone(), st.cached_tcp_ts.1)
+            } else {
+                (current_network_context(), check_tcp_timestamps())
+            }
+        };
 
         let mut warnings = Vec::new();
         if driver == DriverState::StopPending {

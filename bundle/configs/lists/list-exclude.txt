@@ -129,3 +129,10 @@ t-bank-app.ru
 tochka-tech.com
 tochka.com
 vtb.ru
+cloudcode-pa.googleapis.com
+daily-cloudcode-pa.googleapis.com
+aicode.googleapis.com
+antigravity.google
+dns.dns-ai.ru
+accounts.google.com
+oauth2.googleapis.com

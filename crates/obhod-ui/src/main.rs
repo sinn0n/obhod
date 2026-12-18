@@ -102,12 +102,17 @@ struct ObhodApp {
     tray: Option<TrayController>,
     tx_task: Sender<WorkerTask>,
     rx_ev: Receiver<WorkerEvent>,
+    window_visible: bool,
     allow_close: bool,
     _guard: SingleInstanceGuard,
 }
 
 impl ObhodApp {
-    fn new(cc: &eframe::CreationContext<'_>, guard: SingleInstanceGuard) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        guard: SingleInstanceGuard,
+        start_minimized: bool,
+    ) -> Self {
         setup_fonts_and_theme(&cc.egui_ctx);
 
         let logo_texture = load_logo_color_image(EMBEDDED_LOGO_PNG).map(|img| {
@@ -201,6 +206,7 @@ impl ObhodApp {
             tray,
             tx_task,
             rx_ev,
+            window_visible: !start_minimized,
             allow_close: false,
             _guard: guard,
         };
@@ -381,8 +387,10 @@ impl ObhodApp {
         if let Some(action) = tray.poll_action() {
             match action {
                 TrayAction::OpenWindow => {
+                    self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.dispatch_ipc(IpcRequest::GetStatus);
                 }
                 TrayAction::ToggleMaster => {
                     if self.service_online {
@@ -419,6 +427,7 @@ impl ObhodApp {
             .iter()
             .find(|p| p.name.to_lowercase().contains(needle))
             .map(|p| match p.rtt_ms {
+                Some(0) => "< 1 мс (через VPN-туннель)".to_string(),
                 Some(ms) => format!("{ms} мс (±{} мс)", p.jitter_ms.unwrap_or(0)),
                 None => "нет ответа".to_string(),
             })
@@ -428,7 +437,13 @@ impl ObhodApp {
     fn current_apex_rtt_label(&self) -> String {
         self.ping_history
             .back()
-            .map(|ms| format!("{ms} мс (+0 мс)"))
+            .map(|&ms| {
+                if ms == 0 {
+                    "< 1 мс (активен VPN)".to_string()
+                } else {
+                    format!("{ms} мс (+0 мс)")
+                }
+            })
             .unwrap_or_else(|| "—".to_string())
     }
 
@@ -491,6 +506,7 @@ impl eframe::App for ObhodApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.tray.is_some()
         {
+            self.window_visible = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
@@ -498,16 +514,34 @@ impl eframe::App for ObhodApp {
         self.drain_events(ctx);
         self.handle_tray(ctx);
 
-        if self.last_poll.elapsed() >= Duration::from_secs(4) {
+        let poll_interval = if self.window_visible {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(15)
+        };
+        if self.last_poll.elapsed() >= poll_interval {
             self.last_poll = Instant::now();
             self.dispatch_ipc(IpcRequest::GetStatus);
         }
-        if self.service_online && self.last_ping_poll.elapsed() >= Duration::from_secs(15) {
+
+        let apex_live = self.status.as_ref().is_some_and(|s| s.apex_game_running);
+        // Never run background ping probes while hidden in tray or during an active Apex Legends match.
+        if self.window_visible
+            && self.service_online
+            && !apex_live
+            && self.last_ping_poll.elapsed() >= Duration::from_secs(30)
+        {
             self.last_ping_poll = Instant::now();
             self.dispatch_ipc(IpcRequest::MeasurePing);
         }
         if self.last_update_check.elapsed() >= Duration::from_secs(6 * 3600) {
             self.trigger_app_update_check(false);
+        }
+
+        // Skip full UI layout & GPU rendering while minimized to system tray (~0% background CPU).
+        if !self.window_visible {
+            ctx.request_repaint_after(Duration::from_millis(800));
+            return;
         }
 
         // Left Sidebar (Variant B — Discord / GearUP Gaming Dashboard)
@@ -550,6 +584,35 @@ impl eframe::App for ObhodApp {
                             });
                         });
                     ui.add_space(10.0);
+                }
+
+                // Service Warnings Banner (e.g. Active VPN detected — explains ping spike & conflicts)
+                if let Some(warnings) = self.status.as_ref().map(|s| s.warnings.clone()) {
+                    if !warnings.is_empty() {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(66, 32, 6))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                for w in &warnings {
+                                    ui.colored_label(
+                                        Color32::from_rgb(253, 224, 71),
+                                        RichText::new(format!("⚠ {w}")).size(12.5).strong(),
+                                    );
+                                    if w.contains("VPN") {
+                                        ui.label(
+                                            RichText::new(
+                                                "Пока включён сторонний VPN, трафик игр идёт через VPN-сервер (пинг растёт!) и может конфликтовать с Obhod и Antigravity. Выключите сторонний VPN для прямого пинга +0 мс.",
+                                            )
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(254, 240, 138)),
+                                        );
+                                    }
+                                }
+                            });
+                        ui.add_space(10.0);
+                    }
                 }
 
                 // Feedback / Error Banner
@@ -599,7 +662,12 @@ impl eframe::App for ObhodApp {
                     });
             });
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        let repaint_delay = if self.busy || self.updating_app {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(600)
+        };
+        ctx.request_repaint_after(repaint_delay);
     }
 }
 
@@ -1602,6 +1670,22 @@ impl ObhodApp {
                         }
                     });
             });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label("UDP порты игр:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.apex.udp_ports)
+                        .desired_width(130.0),
+                );
+                if ui.small_button("Apex Zero-Ping (37000-40000)").clicked() {
+                    self.settings.apex.game_filter_mode = GameFilterMode::UdpOnly;
+                    self.settings.apex.udp_ports = "37000-40000".to_string();
+                }
+                if ui.small_button("Все игры (1024-65535)").clicked() {
+                    self.settings.apex.game_filter_mode = GameFilterMode::UdpOnly;
+                    self.settings.apex.udp_ports = "1024-65535".to_string();
+                }
+            });
         });
 
         ui.add_space(10.0);
@@ -1752,6 +1836,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Obhod",
         options,
-        Box::new(move |cc| Ok(Box::new(ObhodApp::new(cc, guard)))),
+        Box::new(move |cc| Ok(Box::new(ObhodApp::new(cc, guard, start_minimized)))),
     )
 }

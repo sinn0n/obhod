@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use obhod_ipc::AppSettings;
+use obhod_ipc::{AppSettings, GameFilterMode};
 use thiserror::Error;
 
 use crate::paths::ObhodPaths;
@@ -59,7 +59,20 @@ pub fn load_settings(paths: &ObhodPaths) -> Result<AppSettings, ConfigError> {
         return Ok(defaults);
     }
     let raw = fs::read_to_string(&path)?;
-    let settings: AppSettings = serde_json::from_str(&raw)?;
+    let mut settings: AppSettings = serde_json::from_str(&raw)?;
+    // One-time v1.1.1 migration: switch legacy all-ports GameFilter (TCP+UDP 1024-65535)
+    // to low-overhead Apex UDP-only range so local proxies (Antigravity) and game ping stay untouched.
+    if settings.config_schema_version < 2 {
+        if settings.apex.game_filter_mode == GameFilterMode::All
+            && settings.apex.tcp_ports == "1024-65535"
+            && settings.apex.udp_ports == "1024-65535"
+        {
+            settings.apex.game_filter_mode = GameFilterMode::UdpOnly;
+            settings.apex.udp_ports = "37000-40000".to_string();
+        }
+        settings.config_schema_version = 2;
+        let _ = save_settings(paths, &settings);
+    }
     Ok(settings)
 }
 

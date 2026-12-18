@@ -11,6 +11,8 @@ pub const WINDOWS_SERVICE_NAME: &str = "ObhodService";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
+    /// Internal schema version for one-time safe defaults migration (v1.1.1 = 2).
+    pub config_schema_version: u32,
     /// Master toggle state saved between launches.
     pub enabled: bool,
     /// Active zapret2 strategy id (e.g. "general", "alt", "alt4", "alt11", "fake-tls-auto", "simple-fake").
@@ -34,6 +36,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            config_schema_version: 2,
             enabled: true,
             strategy_id: "general".to_string(),
             network_strategies: BTreeMap::new(),
@@ -84,8 +87,8 @@ pub enum YoutubeWsMode {
 pub enum GameFilterMode {
     Disabled,
     TcpOnly,
-    UdpOnly,
     #[default]
+    UdpOnly,
     All,
 }
 
@@ -118,9 +121,10 @@ pub struct ApexOptions {
 impl Default for ApexOptions {
     fn default() -> Self {
         Self {
-            game_filter_mode: GameFilterMode::All,
+            // UdpOnly + Apex match range avoids diverting TCP 1024-65535 (local proxies, Antigravity, apps).
+            game_filter_mode: GameFilterMode::UdpOnly,
             tcp_ports: "1024-65535".to_string(),
-            udp_ports: "1024-65535".to_string(),
+            udp_ports: "37000-40000".to_string(),
             ipset_mode: IpsetMode::Loaded,
             eac_safe_mode: true,
         }

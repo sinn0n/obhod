@@ -42,8 +42,17 @@ pub fn current_network_context() -> NetworkContext {
     let default_if_index = default_row.as_ref().map(|r| r.if_index);
     let default_gateway = default_row.as_ref().map(|r| r.next_hop);
 
-    // Heuristic VPN detection: check adapter descriptions via `route`/`ipconfig` only if multiple default routes exist or gateway looks like a tunnel.
-    let vpn_detected = detect_vpn_adapter_name();
+    // Detect VPN via adapter names, split-default routes (0.0.0.0/1 + 128.0.0.0/1), or VPN tunnel processes.
+    let split_tunnel_active = has_split_default_vpn_route();
+    let vpn_detected = detect_vpn_adapter_name()
+        .or_else(detect_vpn_process_name)
+        .or_else(|| {
+            if split_tunnel_active {
+                Some("VPN-туннель (перехват 0.0.0.0/1 + 128.0.0.0/1)".to_string())
+            } else {
+                None
+            }
+        });
 
     // If a VPN holds the lowest-metric default route, prefer the next physical default route for ISP socket pinning.
     let physical_if_index = if vpn_detected.is_some() && routes.len() > 1 {
@@ -121,6 +130,62 @@ fn list_default_ipv4_routes() -> Vec<DefaultRouteRow> {
     out
 }
 
+fn has_split_default_vpn_route() -> bool {
+    let mut has_low_half = false;
+    let mut has_high_half = false;
+    unsafe {
+        let mut size: u32 = 0;
+        let first = GetIpForwardTable(ptr::null_mut(), &mut size, 1);
+        if (first != ERROR_INSUFFICIENT_BUFFER && first != 0) || size == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let table_ptr = buf.as_mut_ptr().cast::<MIB_IPFORWARDTABLE>();
+        if GetIpForwardTable(table_ptr, &mut size, 1) != 0 {
+            return false;
+        }
+        let count = (*table_ptr).dwNumEntries as usize;
+        let rows_ptr = (*table_ptr).table.as_ptr();
+        for i in 0..count {
+            let row: MIB_IPFORWARDROW = *rows_ptr.add(i);
+            let dest = Ipv4Addr::from(u32::from_be(row.dwForwardDest));
+            let mask = Ipv4Addr::from(u32::from_be(row.dwForwardMask));
+            if mask == Ipv4Addr::new(128, 0, 0, 0) {
+                if dest == Ipv4Addr::new(0, 0, 0, 0) {
+                    has_low_half = true;
+                } else if dest == Ipv4Addr::new(128, 0, 0, 0) {
+                    has_high_half = true;
+                }
+            }
+        }
+    }
+    has_low_half && has_high_half
+}
+
+fn detect_vpn_process_name() -> Option<String> {
+    let vpn_procs = [
+        ("redflagvpnservice.exe", "Redflag VPN"),
+        ("hev-socks5-tunnel.exe", "TUN VPN (hev-socks5-tunnel)"),
+        ("xray.exe", "Xray / VLESS VPN"),
+        ("sing-box.exe", "Sing-box VPN"),
+        ("hiddify.exe", "Hiddify VPN"),
+        ("amneziavpn.exe", "AmneziaVPN"),
+        ("clash-verge.exe", "Clash Verge VPN"),
+        ("mihomo.exe", "Mihomo / Clash VPN"),
+        ("nekoray.exe", "NekoRay VPN"),
+    ];
+    let running = crate::diagnostics::enumerate_processes();
+    for (_, name) in running {
+        let lower = name.to_ascii_lowercase();
+        for &(exe, label) in &vpn_procs {
+            if lower == exe {
+                return Some(label.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn detect_vpn_adapter_name() -> Option<String> {
     let out = Command::new("ipconfig")
         .creation_flags(CREATE_NO_WINDOW)
@@ -128,6 +193,7 @@ fn detect_vpn_adapter_name() -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let known_vpn_markers = [
+        ("redflag", "Redflag VPN"),
         ("wintun", "Wintun / WireGuard / Sing-box"),
         ("wireguard", "WireGuard"),
         ("amnezia", "AmneziaVPN"),
@@ -139,7 +205,17 @@ fn detect_vpn_adapter_name() -> Option<String> {
         ("tailscale", "Tailscale"),
         ("outline", "Outline VPN"),
         ("v2ray", "V2Ray / Xray TUN"),
+        ("xray", "Xray VPN"),
+        ("sing-box", "Sing-box TUN"),
+        ("singbox", "Sing-box TUN"),
+        ("hiddify", "Hiddify VPN"),
+        ("clash", "Clash VPN"),
+        ("mihomo", "Mihomo VPN"),
         ("nekoray", "NekoRay / Sing-box"),
+        ("-tun-", "VPN TUN-адаптер"),
+        ("tun-v", "VPN TUN-адаптер"),
+        ("tunnel", "VPN Tunnel"),
+        ("vpn", "VPN-адаптер"),
     ];
 
     let mut current_adapter: Option<String> = None;
@@ -194,5 +270,19 @@ mod tests {
         assert_ne!(f1, f3);
         assert_eq!(f1.len(), 12);
         assert!(f1.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn matches_redflag_and_tun_vpn_adapters() {
+        let markers = [
+            ("redflag", "Redflag VPN"),
+            ("tun-v", "VPN TUN-адаптер"),
+            ("wintun", "Wintun"),
+        ];
+        assert_eq!(
+            match_vpn_marker("Неизвестный адаптер redflag-tun-v1", &markers).as_deref(),
+            Some("Redflag VPN")
+        );
+        assert!(match_vpn_marker("Адаптер Ethernet Ethernet", &markers).is_none());
     }
 }

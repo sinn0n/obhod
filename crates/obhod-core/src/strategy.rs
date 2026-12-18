@@ -213,6 +213,27 @@ pub fn compile_winws_command(
     read_lines_into(&paths.user_exclude_domains_path(), &mut exclude_domains)?;
     read_lines_into(&paths.user_exclude_ips_path(), &mut exclude_ips)?;
 
+    // Hardcoded safety exclusions: never let winws2 DPI-desync Antigravity, Smart-DNS, or TUN/Fake-IP subnets
+    for d in [
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com",
+        "antigravity.google",
+        "dns.dns-ai.ru",
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+    ] {
+        exclude_domains.insert(d.to_string());
+    }
+    for cidr in [
+        "198.18.0.0/15",
+        "26.26.26.0/24",
+        "46.29.165.153/32",
+        "45.15.184.29/32",
+    ] {
+        exclude_ips.insert(cidr.to_string());
+    }
+
     if p.discord {
         let prof = load_profile(paths, "discord")?;
         merge_profile_into(
@@ -734,6 +755,14 @@ mod tests {
         assert!(!spec_no_apex.summary.game_filter_active);
         assert!(!spec_no_apex.args.iter().any(|a| a == "--name=GameFilter UDP"));
         assert!(!spec_no_apex.args[0].contains("1024-65535"));
+        assert!(!spec_no_apex.args[1].contains("37000-40000"));
+
+        // Verify Antigravity domains and TUN/Fake-IP subnets are always excluded from winws2
+        let excl_domains = fs::read_to_string(paths.runtime_dir().join("active-exclude-domains.txt")).unwrap();
+        assert!(excl_domains.contains("cloudcode-pa.googleapis.com"));
+        assert!(excl_domains.contains("dns.dns-ai.ru"));
+        let excl_ips = fs::read_to_string(paths.runtime_dir().join("active-exclude-ips.txt")).unwrap();
+        assert!(excl_ips.contains("198.18.0.0/15"));
 
         // Disable Discord -> Discord Voice & hosts entries disappear
         let mut no_discord = AppSettings::default();
