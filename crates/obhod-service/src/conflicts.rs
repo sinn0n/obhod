@@ -10,6 +10,7 @@ use tracing::{info, warn};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
+use crate::dns_forwarder::{is_local_dns_port_free, is_local_proxy_port_free};
 use crate::windivert::flush_dns_cache;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -60,6 +61,21 @@ const KNOWN_CONFLICT_PROCESSES: &[(&str, &str)] = &[
     ("outline.exe", "Outline VPN"),
     ("outlineclient.exe", "Outline VPN"),
     ("warp-svc.exe", "Cloudflare WARP"),
+];
+
+/// Parent supervisor/GUI executables killed FIRST so they cannot respawn child daemons (`ag_dns`, `xray`).
+const SUPERVISOR_FIRST_EXES: &[&str] = &[
+    "ag_unlocker.exe",
+    "ai_unlocker.exe",
+    "redflag.exe",
+    "redflagvpn.exe",
+    "hiddify.exe",
+    "amneziavpn.exe",
+    "clash-verge.exe",
+    "nekoray.exe",
+    "v2rayn.exe",
+    "outline.exe",
+    "outlineclient.exe",
 ];
 
 const AI_UNLOCKER_PROCESSES: &[(&str, &str)] = &[
@@ -143,30 +159,48 @@ pub fn stop_conflicting_software(
         thread::sleep(Duration::from_millis(500));
     }
 
-    // 2. Terminate any remaining allow-listed conflicting processes (never our own winws2 / obhod)
-    let procs = enumerate_processes();
+    // 2. Two-pass process termination: kill supervisor GUIs first (e.g. ag_unlocker, redflag)
+    // so they cannot respawn child daemons (`ag_dns.exe`, `xray.exe`) before pass 2 runs.
     let mut terminated_names = BTreeSet::new();
-    for (pid, name) in procs {
-        let lower = name.to_ascii_lowercase();
-        let is_foreign_winws2 = lower == "winws2.exe" && Some(pid) != own_winws_pid;
-        let is_listed = match_conflict_process(&lower, include_ai_unlocker).is_some();
-
-        if is_foreign_winws2 || is_listed {
-            if terminate_pid(pid) {
-                info!(pid, process = %name, "Остановлен мешающий процесс VPN/обхода");
-                terminated_names.insert(name);
-            } else {
-                warn!(pid, process = %name, "Не удалось завершить процесс");
-                report
-                    .warnings
-                    .push(format!("Не удалось завершить процесс {name} (PID {pid})"));
+    for pass in [true, false] {
+        let procs = enumerate_processes();
+        let mut killed_this_pass = false;
+        for (pid, name) in procs {
+            let lower = name.to_ascii_lowercase();
+            let is_supervisor = SUPERVISOR_FIRST_EXES.contains(&lower.as_str());
+            if pass != is_supervisor {
+                continue;
             }
+            let is_foreign_winws2 = lower == "winws2.exe" && Some(pid) != own_winws_pid;
+            let is_listed = match_conflict_process(&lower, include_ai_unlocker).is_some();
+
+            if is_foreign_winws2 || is_listed {
+                if terminate_pid(pid) {
+                    info!(pid, process = %name, "Остановлен мешающий процесс VPN/обхода");
+                    terminated_names.insert(name);
+                    killed_this_pass = true;
+                } else {
+                    warn!(pid, process = %name, "Не удалось завершить процесс");
+                    report
+                        .warnings
+                        .push(format!("Не удалось завершить процесс {name} (PID {pid})"));
+                }
+            }
+        }
+        if killed_this_pass {
+            thread::sleep(Duration::from_millis(300));
         }
     }
     report.stopped_processes = terminated_names.into_iter().collect();
 
-    if !report.stopped_processes.is_empty() {
-        thread::sleep(Duration::from_millis(350));
+    // Wait up to 2.5s for 127.0.0.53:53 and 127.0.0.1:53129 to finish releasing after stopping AI Unlocker.
+    if include_ai_unlocker {
+        for _ in 0..10 {
+            if is_local_dns_port_free() && is_local_proxy_port_free() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
     }
 
     // 3. If AI Unlocker was stopped, remove its stale AG_UNLOCKER_NRPT_* rules so Antigravity can use Obhod cleanly

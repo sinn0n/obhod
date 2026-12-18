@@ -18,8 +18,18 @@ pub fn probe_tls_sni(host: &str, port: u16, timeout: Duration) -> Result<u32, St
 
 /// Same as `probe_tls_sni`, connecting directly to a specific socket address (used by Smart-DNS verification).
 pub fn probe_tls_sni_addr(addr: SocketAddr, sni_host: &str, timeout: Duration) -> Result<u32, String> {
+    probe_tls_sni_addr_pinned(addr, sni_host, timeout, 0)
+}
+
+/// Sends a real TLS ClientHello with SNI to `addr`, optionally pinned via `IP_UNICAST_IF`.
+pub fn probe_tls_sni_addr_pinned(
+    addr: SocketAddr,
+    sni_host: &str,
+    timeout: Duration,
+    pin_if_index: u32,
+) -> Result<u32, String> {
     let start = Instant::now();
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let mut stream = crate::net_pin::connect_tcp_pinned(addr, timeout, pin_if_index)
         .map_err(|e| format!("TCP connect: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));

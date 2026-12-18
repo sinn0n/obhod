@@ -4,6 +4,7 @@ mod autofix;
 mod conflicts;
 mod daemon;
 mod dns_forwarder;
+mod loopback_door;
 mod pipe_server;
 mod proxy_server;
 mod route_table;
@@ -98,6 +99,8 @@ enum Commands {
     ClearDiscordCache,
     /// Probe free Smart-DNS providers for Antigravity endpoints and verify TLS liveness.
     TestSmartDns,
+    /// Full live end-to-end test of Antigravity routing (pinned HTTP/2 DoH + local CONNECT proxy + real TLS/HTTP to Google).
+    TestAntigravity,
     /// Auto-test strategies against your ISP and save the best one (requires Administrator).
     AutoTest {
         /// Test every strategy even after finding a 100% working one.
@@ -169,6 +172,7 @@ fn main() -> Result<()> {
         Commands::Processes => cmd_processes(),
         Commands::ClearDiscordCache => cmd_clear_discord_cache(),
         Commands::TestSmartDns => cmd_test_smart_dns(&paths),
+        Commands::TestAntigravity => cmd_test_antigravity(&paths),
         Commands::AutoTest { all } => cmd_auto_test(&paths, all),
         Commands::Run {
             strategy,
@@ -426,7 +430,11 @@ fn cmd_clear_discord_cache() -> Result<()> {
 fn cmd_test_smart_dns(paths: &ObhodPaths) -> Result<()> {
     let settings = load_settings(paths)?;
     let pool = load_smart_dns_pool(paths)?;
-    println!("Проверка пула бесплатных Smart-DNS ({} серверов)...", pool.providers.len());
+    println!(
+        "Проверка пула бесплатных Smart-DNS ({} провайдеров, pin ifIndex={})...",
+        pool.providers.iter().filter(|p| p.enabled).count(),
+        obhod_core::net_pin::current_isp_pin_if_index()
+    );
     for host in &pool.gate_hosts {
         let verified = probe_smart_dns_for_host(&pool, host, settings.antigravity.custom_dns.as_deref());
         println!("\nДомен: {host}");
@@ -435,11 +443,178 @@ fn cmd_test_smart_dns(paths: &ObhodPaths) -> Result<()> {
         } else {
             for c in verified {
                 println!(
-                    "  [OK]   {:<15} -> {} (TTL {}s, TLS {} мс)",
-                    c.provider_name, c.substituted_ip, c.ttl, c.tls_rtt_ms
+                    "  [OK]   {:<15} -> {} (TTL {}s, TLS {} мс, pin_isp={})",
+                    c.provider_name, c.substituted_ip, c.ttl, c.tls_rtt_ms, c.use_isp_pin
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn cmd_test_antigravity(paths: &ObhodPaths) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use obhod_core::net_pin::current_isp_pin_if_index;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, ClientConnection, StreamOwned};
+
+    use crate::proxy_server::{LocalConnectProxy, LISTEN_IP};
+    use crate::route_table::RouteTable;
+
+    let net_ctx = current_network_context();
+    let pin = current_isp_pin_if_index();
+    println!(
+        "=== Комплексный live-тест маршрута Antigravity ===\n\
+         Сеть: {} | VPN: {} | Физический ifIndex для IP_UNICAST_IF: {}",
+        net_ctx.fingerprint,
+        net_ctx.vpn_detected.as_deref().unwrap_or("нет"),
+        pin
+    );
+
+    let settings = load_settings(paths)?;
+    let pool = load_smart_dns_pool(paths)?;
+    let routes = RouteTable::new(
+        pool,
+        settings.antigravity.custom_proxy.as_deref(),
+        settings.antigravity.custom_dns.as_deref(),
+    );
+
+    let t0 = Instant::now();
+    routes.refresh_all_hosts();
+    println!(
+        "\n1. Параллельный опрос Smart-DNS (dns.dns-ai.ru HTTP/2 DoH) завершён за {} мс:",
+        t0.elapsed().as_millis()
+    );
+    for host in routes.gate_hosts() {
+        let ips = routes.usable_smart_dns_ips(host);
+        if ips.is_empty() {
+            println!("   [INFO] {host:<36} -> нет отдельной подмены (используется общий прокси/VPN fallback)");
+        } else {
+            for (prov, ip, ttl, use_pin) in ips {
+                println!(
+                    "   [OK]   {host:<36} -> {ip} (провайдер: {prov}, TTL {ttl}s, pin_isp={use_pin})"
+                );
+            }
+        }
+    }
+
+    // Spin up a real ephemeral LocalConnectProxy so we test actual CONNECT + TLS + HTTP without colliding with port 53129
+    let listener = TcpListener::bind((LISTEN_IP, 0))?;
+    let port = listener.local_addr()?.port();
+    let mut proxy = LocalConnectProxy::start_with_listener(listener, port, routes.clone())
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    println!("\n2. Сквозная проверка HTTPS через локальный CONNECT прокси (127.0.0.1:{port}):");
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    #[allow(deprecated)]
+    let tls_cfg = Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls ring protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let check_hosts = [
+        "oauth2.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com",
+    ];
+    let mut passed = 0usize;
+    for host in check_hosts {
+        let start = Instant::now();
+        let res: Result<String, String> = (|| {
+            let mut tcp = TcpStream::connect((LISTEN_IP, port))
+                .map_err(|e| format!("proxy connect: {e}"))?;
+            tcp.set_read_timeout(Some(Duration::from_secs(6))).ok();
+            tcp.set_write_timeout(Some(Duration::from_secs(6))).ok();
+            let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            tcp.write_all(req.as_bytes())
+                .map_err(|e| format!("CONNECT write: {e}"))?;
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 4096 {
+                let n = tcp.read(&mut b).map_err(|e| format!("CONNECT read: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                head.push(b[0]);
+            }
+            let status_line = String::from_utf8_lossy(&head)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !status_line.contains(" 200 ") {
+                return Err(format!("CONNECT отклонил: {status_line}"));
+            }
+
+            let sni = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+            let conn = ClientConnection::new(Arc::clone(&tls_cfg), sni)
+                .map_err(|e| format!("TLS init: {e}"))?;
+            let mut tls = StreamOwned::new(conn, tcp);
+            let http = format!(
+                "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Obhod-Test/1.0\r\nConnection: close\r\n\r\n"
+            );
+            tls.write_all(http.as_bytes())
+                .map_err(|e| format!("TLS/HTTP write: {e}"))?;
+            tls.flush().ok();
+
+            let mut resp = [0u8; 512];
+            let n = tls
+                .read(&mut resp)
+                .map_err(|e| format!("TLS/HTTP read: {e}"))?;
+            let text = String::from_utf8_lossy(&resp[..n]);
+            let first = text.lines().next().unwrap_or("пустой ответ").trim().to_string();
+            let server = text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("server:"))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Ok(if server.is_empty() {
+                first
+            } else {
+                format!("{first} ({server})")
+            })
+        })();
+
+        match res {
+            Ok(summary) => {
+                passed += 1;
+                println!(
+                    "   [OK]   {host:<36} -> {} ({} мс)",
+                    summary,
+                    start.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "   [ERR]  {host:<36} -> {} ({} мс)",
+                    e,
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+    }
+
+    proxy.stop();
+    println!(
+        "\nИтог: {}/{} эндпоинтов Antigravity ответили по HTTPS. Активный маршрут: {}",
+        passed,
+        check_hosts.len(),
+        routes.active_route_label()
+    );
+    if passed < check_hosts.len() {
+        bail!("Не все эндпоинты Antigravity прошли проверку ({passed}/{})", check_hosts.len());
     }
     Ok(())
 }

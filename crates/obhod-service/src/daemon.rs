@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use obhod_core::checksum::verify_zapret_bundle;
 use obhod_core::config::{load_settings, save_settings};
 use obhod_core::diagnostics::{
-    clear_discord_cache, is_apex_running, list_process_remote_endpoints, load_user_lists,
-    run_diagnostics, save_user_lists,
+    clear_discord_cache, is_apex_running, is_external_ai_unlocker_running,
+    list_process_remote_endpoints, load_user_lists, run_diagnostics, save_user_lists,
 };
 use obhod_core::hosts::{has_managed_block, remove_hosts_block, system_hosts_path};
 use obhod_core::netif::{current_network_context, NetworkContext};
@@ -23,6 +23,7 @@ use crate::antigravity_router::AntigravityRouter;
 use crate::auto_tester::run_strategy_auto_test;
 use crate::autofix::start_with_autofix;
 use crate::conflicts::{detect_active_conflicts, stop_conflicting_software};
+use crate::dns_forwarder::{is_local_dns_port_free, is_local_proxy_port_free};
 use crate::windivert::{
     check_tcp_timestamps, clean_unload_windivert, find_winws_pids, flush_dns_cache, is_elevated,
     query_windivert_state,
@@ -56,12 +57,19 @@ impl ServiceDaemon {
         let fp = net_ctx.fingerprint.clone();
         let tcp_ts = check_tcp_timestamps();
         let now = Instant::now();
+        // Start Plane B (Antigravity router on 127.0.0.1:53129 + 127.0.0.53:53 + 127.65.71.1-3:443)
+        // immediately on daemon startup (independent of winws2 DPI toggle), respecting external AI Unlocker.
+        let initial_ag = if settings.antigravity.enabled {
+            Some(AntigravityRouter::start(&paths, &settings))
+        } else {
+            None
+        };
         Self {
             paths: Arc::new(paths),
             state: Arc::new(Mutex::new(RuntimeState {
                 settings,
                 runner: None,
-                antigravity: None,
+                antigravity: initial_ag,
                 eac_paused: false,
                 last_autofix_summary: None,
                 last_network_fp: fp,
@@ -150,12 +158,32 @@ impl ServiceDaemon {
                     }
                 }
             }
+
+            // 3. Auto-takeover Antigravity contour if external AI Unlocker was closed by the user
+            // so `127.0.0.1:53129` (AG_LS_PROXY) never stays dead/refused.
+            if st.settings.antigravity.enabled {
+                let need_takeover = st
+                    .antigravity
+                    .as_ref()
+                    .map(|ag| !ag.is_active() && ag.is_yielded())
+                    .unwrap_or(true);
+                if need_takeover
+                    && !is_external_ai_unlocker_running()
+                    && is_local_proxy_port_free()
+                    && is_local_dns_port_free()
+                {
+                    info!("Watchdog: внешний AI Unlocker закрыт — поднимаю встроенный контур Antigravity Obhod");
+                    let ag = AntigravityRouter::start(&self.paths, &st.settings);
+                    st.antigravity = Some(ag);
+                }
+            }
         }
     }
 
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        let _ = self.handle_request(IpcRequest::Stop);
+        self.stop_dpi_internal(true);
+        self.stop_antigravity_internal();
     }
 
     /// Dispatches a single IPC request synchronously and returns a structured `IpcResponse`.
@@ -174,14 +202,24 @@ impl ServiceDaemon {
                         message: format!("не удалось сохранить settings.json: {e}"),
                     };
                 }
-                let was_running = if let Ok(mut st) = self.state.lock() {
-                    st.settings = new_settings;
-                    st.runner.is_some()
+                let (was_running, ag_changed, ag_settings) = if let Ok(mut st) = self.state.lock() {
+                    let ag_diff = st.settings.antigravity != new_settings.antigravity;
+                    st.settings = new_settings.clone();
+                    (st.runner.is_some(), ag_diff, st.settings.clone())
                 } else {
-                    false
+                    (false, false, new_settings)
                 };
+                if ag_changed {
+                    self.stop_antigravity_internal();
+                    if ag_settings.antigravity.enabled {
+                        let ag = AntigravityRouter::start(&self.paths, &ag_settings);
+                        if let Ok(mut st) = self.state.lock() {
+                            st.antigravity = Some(ag);
+                        }
+                    }
+                }
                 if was_running {
-                    self.stop_internal(false);
+                    self.stop_dpi_internal(false);
                     let _ = self.start_internal(None);
                 }
                 IpcResponse::Status(self.build_status())
@@ -203,7 +241,9 @@ impl ServiceDaemon {
                 Err(e) => IpcResponse::Error { message: e },
             },
             IpcRequest::Stop => {
-                self.stop_internal(true);
+                // Stop DPI winws2 cleanly, but keep Plane B (Antigravity router) alive so
+                // an open Antigravity IDE does not lose 127.0.0.1:53129 when toggling DPI.
+                self.stop_dpi_internal(true);
                 IpcResponse::Status(self.build_status())
             }
             IpcRequest::PauseForEac => {
@@ -227,7 +267,8 @@ impl ServiceDaemon {
                 }
             }
             IpcRequest::RollbackAll => {
-                self.stop_internal(true);
+                self.stop_dpi_internal(true);
+                self.stop_antigravity_internal();
                 let _ = clean_unload_windivert();
                 let _ = remove_hosts_block(&system_hosts_path());
                 let _ = remove_nrpt_rules();
@@ -235,7 +276,7 @@ impl ServiceDaemon {
                 IpcResponse::Message("Полный откат выполнен: WinDivert выгружен, hosts и NRPT очищены.".to_string())
             }
             IpcRequest::RunAutoTest => {
-                self.stop_internal(false);
+                self.stop_dpi_internal(false);
                 let mut settings = self
                     .state
                     .lock()
@@ -274,7 +315,7 @@ impl ServiceDaemon {
                         .map(|s| s.runner.is_some())
                         .unwrap_or(false);
                     if was_running {
-                        self.stop_internal(false);
+                        self.stop_dpi_internal(false);
                         let _ = self.start_internal(None);
                     }
                     IpcResponse::Ok
@@ -291,17 +332,16 @@ impl ServiceDaemon {
             IpcRequest::StopConflicts {
                 include_ai_unlocker,
             } => {
-                let (own_pid, was_running, settings_snap) = self
+                let (own_pid, settings_snap) = self
                     .state
                     .lock()
                     .map(|st| {
                         (
                             st.runner.as_ref().and_then(ZapretRunner::pid),
-                            st.runner.is_some(),
                             st.settings.clone(),
                         )
                     })
-                    .unwrap_or_else(|_| (None, false, AppSettings::default()));
+                    .unwrap_or_else(|_| (None, AppSettings::default()));
 
                 let mut report = stop_conflicting_software(own_pid, include_ai_unlocker);
 
@@ -309,12 +349,19 @@ impl ServiceDaemon {
                 let fresh_net = current_network_context();
                 if let Ok(mut st) = self.state.lock() {
                     st.cached_net_ctx = (Instant::now(), fresh_net);
-                    if was_running && settings_snap.antigravity.enabled {
-                        if let Some(mut old_ag) = st.antigravity.take() {
-                            old_ag.stop();
-                        }
-                        let new_ag = AntigravityRouter::start(&self.paths, &settings_snap);
-                        report.antigravity_restarted = new_ag.is_active();
+                }
+
+                // UNCONDITIONALLY start/restart our Antigravity contour if enabled (even if DPI winws2 is OFF!)
+                // so `127.0.0.1:53129` (AG_LS_PROXY) + `127.0.0.53:53` + `127.65.71.1-3:443` take over immediately.
+                if settings_snap.antigravity.enabled {
+                    self.stop_antigravity_internal();
+                    let new_ag = if include_ai_unlocker {
+                        AntigravityRouter::start_takeover(&self.paths, &settings_snap)
+                    } else {
+                        AntigravityRouter::start(&self.paths, &settings_snap)
+                    };
+                    report.antigravity_restarted = new_ag.is_active();
+                    if let Ok(mut st) = self.state.lock() {
                         st.antigravity = Some(new_ag);
                     }
                 }
@@ -337,7 +384,7 @@ impl ServiceDaemon {
                         .map(|s| s.runner.is_some())
                         .unwrap_or(false);
                     if was_running {
-                        self.stop_internal(false);
+                        self.stop_dpi_internal(false);
                         let _ = self.start_internal(None);
                     }
                     IpcResponse::Message(format!(
@@ -362,38 +409,52 @@ impl ServiceDaemon {
         &self,
         strategy_override: Option<&str>,
     ) -> Result<obhod_ipc::AutofixReport, String> {
-        self.stop_internal(false);
+        self.stop_dpi_internal(false);
 
-        let mut settings = self
+        let (mut settings, need_ag_start) = self
             .state
             .lock()
-            .map(|s| s.settings.clone())
-            .unwrap_or_default();
+            .map(|s| {
+                let ag_already_active = s.antigravity.as_ref().is_some_and(AntigravityRouter::is_active);
+                (s.settings.clone(), s.settings.antigravity.enabled && !ag_already_active)
+            })
+            .unwrap_or_else(|_| (AppSettings::default(), true));
 
         let (runner, report) =
             start_with_autofix(&self.paths, &mut settings, strategy_override, true)
                 .map_err(|e| e.to_string())?;
-        let ag = AntigravityRouter::start(&self.paths, &settings);
+        let maybe_ag = if need_ag_start {
+            Some(AntigravityRouter::start(&self.paths, &settings))
+        } else {
+            None
+        };
 
         if let Ok(mut st) = self.state.lock() {
             st.settings = settings;
             st.runner = Some(runner);
-            st.antigravity = Some(ag);
+            if let Some(ag) = maybe_ag {
+                st.antigravity = Some(ag);
+            }
             st.eac_paused = false;
             st.last_autofix_summary = report.applied_fixes.last().cloned();
         }
         Ok(report)
     }
 
-    fn stop_internal(&self, rollback_hosts: bool) {
+    fn stop_dpi_internal(&self, rollback_hosts: bool) {
         if let Ok(mut st) = self.state.lock() {
             if let Some(mut r) = st.runner.take() {
                 r.stop(rollback_hosts);
             }
+            st.eac_paused = false;
+        }
+    }
+
+    fn stop_antigravity_internal(&self) {
+        if let Ok(mut st) = self.state.lock() {
             if let Some(mut ag) = st.antigravity.take() {
                 ag.stop();
             }
-            st.eac_paused = false;
         }
     }
 

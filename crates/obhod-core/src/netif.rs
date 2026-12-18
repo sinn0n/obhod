@@ -54,17 +54,12 @@ pub fn current_network_context() -> NetworkContext {
             }
         });
 
-    // If a VPN holds the lowest-metric default route, prefer the next physical default route for ISP socket pinning.
-    let physical_if_index = if vpn_detected.is_some() && routes.len() > 1 {
-        routes
-            .iter()
-            .skip(1)
-            .find(|r| !is_tunnel_gateway(r.next_hop))
-            .map(|r| r.if_index)
-            .or(default_if_index)
-    } else {
-        default_if_index
-    };
+    // Prefer the lowest-metric non-tunnel default route for physical ISP socket pinning (IP_UNICAST_IF).
+    let physical_if_index = routes
+        .iter()
+        .find(|r| !is_tunnel_gateway(r.next_hop))
+        .map(|r| r.if_index)
+        .or(default_if_index);
 
     let fingerprint = compute_fingerprint(default_gateway, physical_if_index);
 

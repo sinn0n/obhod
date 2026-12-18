@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use tracing::info;
 const INITIAL_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_COOLDOWN: Duration = Duration::from_secs(600);
 const SWITCH_MARGIN_PCT: u32 = 20;
+const ON_DEMAND_MIN_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamProxyKind {
@@ -93,6 +95,7 @@ struct InnerState {
     user_proxy: Option<ParsedUpstreamProxy>,
     custom_dns: Option<String>,
     host_candidates: HashMap<String, Vec<CachedHostCandidate>>,
+    last_probe_attempt: HashMap<String, Instant>,
     cooldowns: HashMap<String, CooldownEntry>,
     active_route_label: String,
 }
@@ -102,6 +105,7 @@ struct InnerState {
 pub struct RouteTable {
     pool: Arc<SmartDnsPool>,
     state: Arc<Mutex<InnerState>>,
+    loopback_door_active: Arc<AtomicBool>,
 }
 
 impl RouteTable {
@@ -114,7 +118,7 @@ impl RouteTable {
         let label = if user_proxy.is_some() {
             "свой прокси".to_string()
         } else {
-            "Smart-DNS (инициализация)".to_string()
+            "Smart-DNS (dns.dns-ai.ru)".to_string()
         };
 
         Self {
@@ -123,10 +127,20 @@ impl RouteTable {
                 user_proxy,
                 custom_dns: custom_dns.map(String::from),
                 host_candidates: HashMap::new(),
+                last_probe_attempt: HashMap::new(),
                 cooldowns: HashMap::new(),
                 active_route_label: label,
             })),
+            loopback_door_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn set_loopback_door_active(&self, active: bool) {
+        self.loopback_door_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_loopback_door_active(&self) -> bool {
+        self.loopback_door_active.load(Ordering::SeqCst)
     }
 
     pub fn gate_hosts(&self) -> &[String] {
@@ -158,64 +172,109 @@ impl RouteTable {
         Some(proxy)
     }
 
-    /// Probes all configured gate hosts against the Smart-DNS pool and refreshes cache.
+    /// Probes all configured gate hosts in parallel so startup finishes in < 1 second.
     pub fn refresh_all_hosts(&self) {
+        std::thread::scope(|scope| {
+            for host in &self.pool.gate_hosts {
+                let this = self.clone();
+                let h = host.clone();
+                scope.spawn(move || {
+                    this.refresh_host(&h);
+                });
+            }
+        });
+    }
+
+    /// Ensures `host` has been probed at least once recently (fast on-demand lookup on cold start
+    /// so the very first Antigravity request never falls back blindly to blocked Russian Google).
+    pub fn ensure_host_ready(&self, host: &str) {
+        let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let should_probe = self
+            .state
+            .lock()
+            .map(|mut g| {
+                let has_usable = g.host_candidates.get(&key).is_some_and(|list| {
+                    list.iter()
+                        .any(|item| !is_in_cooldown(&g.cooldowns, &format!("ip:{}", item.candidate.substituted_ip)))
+                });
+                if has_usable {
+                    return false;
+                }
+                if g.last_probe_attempt
+                    .get(&key)
+                    .is_some_and(|at| at.elapsed() < ON_DEMAND_MIN_INTERVAL)
+                {
+                    return false;
+                }
+                g.last_probe_attempt.insert(key.clone(), Instant::now());
+                true
+            })
+            .unwrap_or(false);
+
+        if should_probe {
+            self.refresh_host(&key);
+        }
+    }
+
+    /// Probes a single gate host against the Smart-DNS pool and updates cached candidates.
+    pub fn refresh_host(&self, host: &str) {
+        let host_key = host.trim().trim_end_matches('.').to_ascii_lowercase();
         let custom_dns = self
             .state
             .lock()
             .ok()
-            .and_then(|g| g.custom_dns.clone());
+            .and_then(|mut g| {
+                g.last_probe_attempt.insert(host_key.clone(), Instant::now());
+                g.custom_dns.clone()
+            });
 
-        for host in &self.pool.gate_hosts {
-            let verified = probe_smart_dns_for_host(&self.pool, host, custom_dns.as_deref());
-            let now = Instant::now();
-            if let Ok(mut g) = self.state.lock() {
-                if !verified.is_empty() {
-                    let best = &verified[0];
-                    // Apply 20% hysteresis margin if current winner is still valid & close in latency
-                    let keep_existing = g
-                        .host_candidates
-                        .get(&host.to_ascii_lowercase())
-                        .and_then(|prev| prev.first())
-                        .is_some_and(|prev_best| {
-                            verified.iter().any(|c| {
-                                c.substituted_ip == prev_best.candidate.substituted_ip
-                                    && c.tls_rtt_ms * 100
-                                        <= best.tls_rtt_ms * (100 + SWITCH_MARGIN_PCT)
-                            })
-                        });
+        let verified = probe_smart_dns_for_host(&self.pool, &host_key, custom_dns.as_deref());
+        let now = Instant::now();
+        if let Ok(mut g) = self.state.lock() {
+            if !verified.is_empty() {
+                let best = &verified[0];
+                let keep_existing = g
+                    .host_candidates
+                    .get(&host_key)
+                    .and_then(|prev| prev.first())
+                    .is_some_and(|prev_best| {
+                        verified.iter().any(|c| {
+                            c.substituted_ip == prev_best.candidate.substituted_ip
+                                && c.tls_rtt_ms * 100
+                                    <= best.tls_rtt_ms * (100 + SWITCH_MARGIN_PCT)
+                        })
+                    });
 
-                    if !keep_existing {
-                        info!(
-                            host = %host,
-                            provider = %best.provider_name,
-                            rtt_ms = best.tls_rtt_ms,
-                            count = verified.len(),
-                            "Smart-DNS маршрут обновлён"
+                if !keep_existing {
+                    info!(
+                        host = %host_key,
+                        provider = %best.provider_name,
+                        rtt_ms = best.tls_rtt_ms,
+                        count = verified.len(),
+                        "Smart-DNS маршрут обновлён"
+                    );
+                    if g.user_proxy.is_none() {
+                        g.active_route_label = format!(
+                            "Smart-DNS ({}, {} мс)",
+                            best.provider_name, best.tls_rtt_ms
                         );
-                        if g.user_proxy.is_none() {
-                            g.active_route_label = format!(
-                                "Smart-DNS ({}, {} мс)",
-                                best.provider_name, best.tls_rtt_ms
-                            );
-                        }
-                        let wrapped = verified
-                            .into_iter()
-                            .map(|c| CachedHostCandidate {
-                                candidate: c,
-                                fetched_at: now,
-                            })
-                            .collect();
-                        g.host_candidates.insert(host.to_ascii_lowercase(), wrapped);
                     }
+                    let wrapped = verified
+                        .into_iter()
+                        .map(|c| CachedHostCandidate {
+                            candidate: c,
+                            fetched_at: now,
+                        })
+                        .collect();
+                    g.host_candidates.insert(host_key, wrapped);
                 }
             }
         }
     }
 
     /// Returns usable Smart-DNS candidates for `host` (excluding entries currently in cooldown).
-    pub fn usable_smart_dns_ips(&self, host: &str) -> Vec<(String, Ipv4Addr, u32)> {
-        let key = host.trim().to_ascii_lowercase();
+    pub fn usable_smart_dns_ips(&self, host: &str) -> Vec<(String, Ipv4Addr, u32, bool)> {
+        let key = host.trim().trim_end_matches('.').to_ascii_lowercase();
         let Ok(g) = self.state.lock() else {
             return Vec::new();
         };
@@ -234,6 +293,7 @@ impl RouteTable {
                     item.candidate.provider_name.clone(),
                     item.candidate.substituted_ip,
                     rem_ttl,
+                    item.candidate.use_isp_pin,
                 ))
             })
             .collect()
