@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "auto-test", "run", "stop", "rollback")]
+    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "smart-dns", "auto-test", "run", "stop", "rollback")]
     [string]$Action = "verify",
 
     [Parameter(Position = 1)]
@@ -33,6 +33,7 @@ switch ($Action) {
     "diagnose"  { Ensure-Built; & $exe diagnose; exit $LASTEXITCODE }
     "ping"      { Ensure-Built; & $exe ping; exit $LASTEXITCODE }
     "processes" { Ensure-Built; & $exe processes; exit $LASTEXITCODE }
+    "smart-dns" { Ensure-Built; & $exe test-smart-dns; exit $LASTEXITCODE }
     "auto-test" {
         Ensure-Built
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

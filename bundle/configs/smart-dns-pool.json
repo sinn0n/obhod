@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "gate_hosts": [
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com"
+  ],
+  "reference_resolvers": [
+    "8.8.8.8",
+    "1.1.1.1"
+  ],
+  "providers": [
+    {
+      "name": "comss-east",
+      "ipv4": "83.220.169.155",
+      "enabled": true,
+      "note": "Public Comss Smart-DNS (primary)"
+    },
+    {
+      "name": "comss-west",
+      "ipv4": "212.109.195.93",
+      "enabled": true,
+      "note": "Public Comss Smart-DNS (secondary)"
+    },
+    {
+      "name": "xbox-dns-ru",
+      "ipv4": "176.99.11.77",
+      "enabled": true,
+      "note": "Public Xbox-DNS Smart-DNS (primary)"
+    },
+    {
+      "name": "xbox-dns-ru-2",
+      "ipv4": "80.78.247.254",
+      "enabled": true,
+      "note": "Public Xbox-DNS Smart-DNS (secondary)"
+    }
+  ]
+}

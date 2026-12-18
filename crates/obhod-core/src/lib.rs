@@ -1,8 +1,11 @@
 pub mod checksum;
 pub mod config;
 pub mod diagnostics;
+pub mod dns_wire;
 pub mod hosts;
 pub mod netif;
+pub mod nrpt;
 pub mod paths;
 pub mod ping;
+pub mod smart_dns;
 pub mod strategy;

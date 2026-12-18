@@ -1,5 +1,9 @@
+mod antigravity_router;
 mod auto_tester;
 mod autofix;
+mod dns_forwarder;
+mod proxy_server;
+mod route_table;
 mod watchdog;
 mod windivert;
 mod zapret_runner;
@@ -17,13 +21,16 @@ use obhod_core::diagnostics::{
 };
 use obhod_core::hosts::{has_managed_block, remove_hosts_block, system_hosts_path};
 use obhod_core::netif::current_network_context;
+use obhod_core::nrpt::{has_nrpt_rules, remove_nrpt_rules};
 use obhod_core::paths::ObhodPaths;
 use obhod_core::ping::measure_standard_pings;
+use obhod_core::smart_dns::{load_smart_dns_pool, probe_smart_dns_for_host};
 use obhod_core::strategy::{compile_winws_command, list_strategy_summaries};
 use obhod_ipc::{DiagnosticSeverity, ServiceStatus};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::antigravity_router::AntigravityRouter;
 use crate::auto_tester::run_strategy_auto_test;
 use crate::autofix::start_with_autofix;
 use crate::watchdog::run_supervised_loop;
@@ -78,6 +85,8 @@ enum Commands {
     Processes,
     /// Clear Discord desktop cache directories safely.
     ClearDiscordCache,
+    /// Probe free Smart-DNS providers for Antigravity endpoints and verify TLS liveness.
+    TestSmartDns,
     /// Auto-test strategies against your ISP and save the best one (requires Administrator).
     AutoTest {
         /// Test every strategy even after finding a 100% working one.
@@ -121,6 +130,7 @@ fn main() -> Result<()> {
         Commands::Ping => cmd_ping(),
         Commands::Processes => cmd_processes(),
         Commands::ClearDiscordCache => cmd_clear_discord_cache(),
+        Commands::TestSmartDns => cmd_test_smart_dns(&paths),
         Commands::AutoTest { all } => cmd_auto_test(&paths, all),
         Commands::Run {
             strategy,
@@ -233,6 +243,8 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
         warnings.push(format!("Обнаружен активный VPN-адаптер: {vpn}"));
     }
 
+    let nrpt_active = has_nrpt_rules();
+
     let status = ServiceStatus {
         running: !pids.is_empty(),
         elevated,
@@ -249,8 +261,12 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
         eac_paused: false,
         network_fingerprint: net_ctx.fingerprint,
         last_autofix_summary: None,
-        antigravity_active: false,
-        antigravity_route: None,
+        antigravity_active: nrpt_active,
+        antigravity_route: if nrpt_active {
+            Some("NRPT + Smart-DNS".to_string())
+        } else {
+            None
+        },
         antigravity_proxy_port: None,
         warnings,
     };
@@ -357,6 +373,27 @@ fn cmd_clear_discord_cache() -> Result<()> {
     Ok(())
 }
 
+fn cmd_test_smart_dns(paths: &ObhodPaths) -> Result<()> {
+    let settings = load_settings(paths)?;
+    let pool = load_smart_dns_pool(paths)?;
+    println!("Проверка пула бесплатных Smart-DNS ({} серверов)...", pool.providers.len());
+    for host in &pool.gate_hosts {
+        let verified = probe_smart_dns_for_host(&pool, host, settings.antigravity.custom_dns.as_deref());
+        println!("\nДомен: {host}");
+        if verified.is_empty() {
+            println!("  [WARN] Нет подтверждённых Smart-DNS подмен с живым TLS (можно указать свой DNS/прокси).");
+        } else {
+            for c in verified {
+                println!(
+                    "  [OK]   {:<15} -> {} (TTL {}s, TLS {} мс)",
+                    c.provider_name, c.substituted_ip, c.ttl, c.tls_rtt_ms
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_auto_test(paths: &ObhodPaths, test_all: bool) -> Result<()> {
     if !is_elevated() {
         bail!("Для автоподбора стратегий (запуска WinDivert) требуются права администратора.");
@@ -398,6 +435,8 @@ fn cmd_run(
     settings.auto_fix_on_start = enable_autofix;
 
     let (runner, report) = start_with_autofix(paths, &mut settings, strategy_override, allow_hosts)?;
+    let mut ag_router = AntigravityRouter::start(paths, &settings);
+
     for fix in &report.applied_fixes {
         info!("[Автофикс] {fix}");
     }
@@ -415,11 +454,15 @@ fn cmd_run(
         strategy = %report.active_strategy_id,
         smoke_ok = report.smoke_ok,
         pid = ?runner.pid(),
+        antigravity_active = ag_router.is_active(),
+        antigravity_route = ?ag_router.route_label(),
+        antigravity_port = ?ag_router.proxy_port(),
         log = %runner.log_path().display(),
-        "Obhod запущен с Game-Safe Watchdog! Нажмите Ctrl+C для чистой остановки."
+        "Obhod запущен (DPI + Antigravity + Game-Safe Watchdog)! Нажмите Ctrl+C для чистой остановки."
     );
 
     run_supervised_loop(paths, &mut settings, runner, stop_flag);
+    ag_router.stop();
     info!("Остановлено чисто. Драйвер WinDivert: {:?}", query_windivert_state());
     Ok(())
 }
@@ -450,6 +493,10 @@ fn cmd_rollback() -> Result<()> {
     match remove_hosts_block(&system_hosts_path()) {
         Ok(changed) => println!("Блок hosts откачен    : {changed}"),
         Err(e) => warn!("Не удалось откатить hosts: {e}"),
+    }
+    match remove_nrpt_rules() {
+        Ok(n) => println!("Правил NRPT удалено   : {n}"),
+        Err(e) => warn!("Не удалось снять правила NRPT: {e}"),
     }
     flush_dns_cache();
     println!("Полный откат завершён.");

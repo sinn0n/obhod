@@ -62,6 +62,14 @@ impl ObhodPaths {
         self.configs_dir().join("strategies.json")
     }
 
+    pub fn smart_dns_pool_path(&self) -> PathBuf {
+        self.configs_dir().join("smart-dns-pool.json")
+    }
+
+    pub fn manifest_path(&self) -> PathBuf {
+        self.configs_dir().join("manifest.json")
+    }
+
     pub fn profiles_dir(&self) -> PathBuf {
         self.configs_dir().join("profiles")
     }
