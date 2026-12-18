@@ -2,6 +2,16 @@
 
 Все заметные изменения проекта `Obhod` фиксируются в этом файле по этапам разработки.
 
+## [1.0.0] - 2026-12-19
+
+### Добавлено (Этап 5 — Автообновления, сборка релиза и установщик)
+* Реализован бесплатный двухуровневый апдейтер `updater.rs`:
+  * **Горячие обновления конфигов** (`strategies.json`, `smart-dns-pool.json`, профили Discord/Apex/YouTube и списки) напрямую с GitHub с автоматическим резервным зеркалом `cdn.jsdelivr.net`, предварительной валидацией JSON и сохранением `.backup`.
+  * **Проверка обновлений программы** через GitHub Releases API с локальным `ETag`-кэшем (не упирается в лимит 60 req/час) и проверкой `SHA-256`.
+* Подключены кнопки «Обновить конфиги с GitHub» и «Проверить обновления программы» в `obhod-ui` и CLI-команды `update-configs` / `check-updates`.
+* Создан скрипт установщика **Inno Setup** (`installer/setup.iss`) с установкой службы Windows, автозапуском в трее и чистым откатом (`rollback` + `uninstall-service`) при удалении.
+* Создан скрипт релизной упаковки (`installer/build-release.ps1`) для сборки портативного архива `Obhod-v1.0.0-win64-portable.zip` и файла контрольных сумм `SHA256SUMS.txt`.
+
 ## [0.4.0-stage4] - 2026-12-19
 
 ### Добавлено (Этап 4 — Служба Windows, Named Pipe IPC, нативный GUI и трей)
@@ -42,4 +52,3 @@
 * Реализован безопасный редактор Windows `hosts` с сохранением кодировок `UTF-8`, `ANSI/CP1251` и `UTF-16` и изолированным блоком `# OBHOD_HOSTS_BEGIN`..`# OBHOD_HOSTS_END`.
 * Реализован запуск `winws2.exe` в Windows Job Object (`KILL_ON_JOB_CLOSE`) и чистая остановка/выгрузка драйвера `WinDivert`/`WinDivert14`.
 * Добавлены CLI-команды `verify`, `list-strategies`, `dry-run`, `status`, `run`, `stop`, `rollback` и обёртки `run.cmd` / `dev.ps1`.
-* Настроен репозиторий GitHub, `.gitattributes`, `LICENSE`, `README.md` и GitHub Actions CI.

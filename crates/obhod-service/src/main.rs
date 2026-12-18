@@ -29,6 +29,7 @@ use obhod_core::paths::ObhodPaths;
 use obhod_core::ping::measure_standard_pings;
 use obhod_core::smart_dns::{load_smart_dns_pool, probe_smart_dns_for_host};
 use obhod_core::strategy::{compile_winws_command, list_strategy_summaries};
+use obhod_core::updater::{check_latest_release, update_configs_from_github};
 use obhod_ipc::{DiagnosticSeverity, ServiceStatus};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -128,6 +129,13 @@ enum Commands {
     InstallService,
     /// Stop and remove ObhodService from Windows SCM (requires Administrator).
     UninstallService,
+    /// Check GitHub Releases for a newer Obhod binary version (with ETag cache).
+    CheckUpdates,
+    /// Hot-update strategies, profiles, and Smart-DNS pool from GitHub / jsDelivr CDN.
+    UpdateConfigs {
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -163,6 +171,8 @@ fn main() -> Result<()> {
         Commands::ServiceRun => run_as_windows_service(paths),
         Commands::InstallService => install_windows_service(&paths),
         Commands::UninstallService => uninstall_windows_service(),
+        Commands::CheckUpdates => cmd_check_updates(&paths),
+        Commands::UpdateConfigs { force } => cmd_update_configs(&paths, force),
     }
 }
 
@@ -545,5 +555,22 @@ fn cmd_daemon(paths: ObhodPaths, autostart: bool) -> Result<()> {
     run_pipe_server(daemon.clone());
     daemon.shutdown();
     let _ = wd.join();
+    Ok(())
+}
+
+fn cmd_check_updates(paths: &ObhodPaths) -> Result<()> {
+    let rep = check_latest_release(paths, env!("CARGO_PKG_VERSION"))?;
+    println!("Текущая версия : {}", rep.current_version);
+    println!("Последний релиз: {}", rep.latest_tag);
+    println!("Обновление     : {}", if rep.update_available { "ДОСТУПНО" } else { "не требуется" });
+    println!("Страница       : {}", rep.html_url);
+    Ok(())
+}
+
+fn cmd_update_configs(paths: &ObhodPaths, force: bool) -> Result<()> {
+    let rep = update_configs_from_github(paths, force)?;
+    println!("Источник       : {}", rep.source);
+    println!("Было -> Стало  : {} -> {}", rep.previous_version, rep.remote_version);
+    println!("Обновлено      : {} ({} файлов)", rep.updated, rep.files_updated.len());
     Ok(())
 }

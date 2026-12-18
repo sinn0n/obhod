@@ -15,6 +15,7 @@ use obhod_core::nrpt::remove_nrpt_rules;
 use obhod_core::paths::ObhodPaths;
 use obhod_core::ping::measure_standard_pings;
 use obhod_core::strategy::list_strategy_summaries;
+use obhod_core::updater::{check_latest_release, update_configs_from_github};
 use obhod_ipc::{AppSettings, DriverState, IpcRequest, IpcResponse, ServiceStatus};
 use tracing::{error, info, warn};
 
@@ -280,11 +281,46 @@ impl ServiceDaemon {
                 Err(e) => IpcResponse::Error { message: e },
             },
             IpcRequest::CheckUpdates => {
-                IpcResponse::Message("Проверка обновлений будет активирована на Этапе 5.".to_string())
+                match check_latest_release(&self.paths, env!("CARGO_PKG_VERSION")) {
+                    Ok(rep) if rep.update_available => IpcResponse::Message(format!(
+                        "Доступно обновление {} (текущая {}): {}",
+                        rep.latest_tag, rep.current_version, rep.html_url
+                    )),
+                    Ok(rep) => IpcResponse::Message(format!(
+                        "У вас актуальная версия ({}, последний релиз: {}).",
+                        rep.current_version, rep.latest_tag
+                    )),
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
             }
-            IpcRequest::ApplyConfigUpdate => {
-                IpcResponse::Message("Обновление конфигов будет активировано на Этапе 5.".to_string())
-            }
+            IpcRequest::ApplyConfigUpdate => match update_configs_from_github(&self.paths, true) {
+                Ok(rep) if rep.updated => {
+                    let was_running = self
+                        .state
+                        .lock()
+                        .map(|s| s.runner.is_some())
+                        .unwrap_or(false);
+                    if was_running {
+                        self.stop_internal(false);
+                        let _ = self.start_internal(None);
+                    }
+                    IpcResponse::Message(format!(
+                        "Конфиги обновлены до {} ({} файлов, источник: {}).",
+                        rep.remote_version,
+                        rep.files_updated.len(),
+                        rep.source
+                    ))
+                }
+                Ok(rep) => IpcResponse::Message(format!(
+                    "Конфиги уже актуальны ({}, источник: {}).",
+                    rep.remote_version, rep.source
+                )),
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
         }
     }
 

@@ -903,6 +903,29 @@ impl ObhodApp {
                     }
                 }
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.service_online && !self.busy,
+                        egui::Button::new("Обновить конфиги с GitHub"),
+                    )
+                    .clicked()
+                {
+                    self.busy = true;
+                    self.dispatch(IpcRequest::ApplyConfigUpdate);
+                }
+                if ui
+                    .add_enabled(
+                        self.service_online && !self.busy,
+                        egui::Button::new("Проверить обновления программы"),
+                    )
+                    .clicked()
+                {
+                    self.busy = true;
+                    self.dispatch(IpcRequest::CheckUpdates);
+                }
+            });
         });
 
         ui.add_space(10.0);

@@ -9,3 +9,4 @@ pub mod paths;
 pub mod ping;
 pub mod smart_dns;
 pub mod strategy;
+pub mod updater;
