@@ -150,4 +150,29 @@ mod tests {
 
         let _ = fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
+
+    #[test]
+    fn migrates_legacy_v1_settings_to_apex_udp_only() {
+        let paths = temp_paths("migrate_v1");
+        ensure_data_layout(&paths).unwrap();
+        let legacy_json = r#"{
+          "enabled": true,
+          "strategy_id": "general",
+          "apex": {
+            "game_filter_mode": "all",
+            "tcp_ports": "1024-65535",
+            "udp_ports": "1024-65535",
+            "ipset_mode": "loaded",
+            "eac_safe_mode": true
+          }
+        }"#;
+        write_atomic(&paths.settings_path(), legacy_json.as_bytes()).unwrap();
+
+        let migrated = load_settings(&paths).unwrap();
+        assert_eq!(migrated.config_schema_version, 2);
+        assert_eq!(migrated.apex.game_filter_mode, GameFilterMode::UdpOnly);
+        assert_eq!(migrated.apex.udp_ports, "37000-40000");
+
+        let _ = fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
 }

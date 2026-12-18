@@ -7,11 +7,16 @@ pub const IPC_PIPE_NAME: &str = r"\\.\pipe\obhod-ipc";
 /// Windows Service Control Manager name.
 pub const WINDOWS_SERVICE_NAME: &str = "ObhodService";
 
+fn legacy_schema_version() -> u32 {
+    1
+}
+
 /// Top-level user configuration persisted to `settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
     /// Internal schema version for one-time safe defaults migration (v1.1.1 = 2).
+    #[serde(default = "legacy_schema_version")]
     pub config_schema_version: u32,
     /// Master toggle state saved between launches.
     pub enabled: bool,
