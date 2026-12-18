@@ -2,7 +2,7 @@
 ; Builds Obhod_setup.exe from `dist/portable/`
 
 #define MyAppName "Obhod"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "sinn0n"
 #define MyAppURL "https://github.com/sinn0n/obhod"
 #define MyAppExeName "obhod-ui.exe"
@@ -62,3 +62,13 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}
 Filename: "{cmd}"; Parameters: "/c taskkill /IM obhod-ui.exe /F"; Flags: runhidden waituntilterminated; RunOnceId: "KillObhodUI"
 Filename: "{app}\obhod-service.exe"; Parameters: "rollback"; StatusMsg: "Откат WinDivert, hosts и NRPT..."; Flags: runhidden waituntilterminated; RunOnceId: "RollbackObhod"
 Filename: "{app}\obhod-service.exe"; Parameters: "uninstall-service"; StatusMsg: "Удаление службы ObhodService..."; Flags: runhidden waituntilterminated; RunOnceId: "UninstallObhodSvc"
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  // Stop running Obhod UI and Windows service cleanly before upgrading files in-place
+  Exec(ExpandConstant('{cmd}'), '/c taskkill /IM obhod-ui.exe /F & sc stop ObhodService & timeout /t 2 /nobreak >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;

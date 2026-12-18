@@ -2,6 +2,12 @@
 
 Все заметные изменения проекта `Obhod` фиксируются в этом файле по этапам разработки.
 
+## [1.0.2] - 2026-12-19
+
+### Исправлено
+* Исправлена ошибка запуска `winws2.exe` с кодом `87` (`desync function 'wssize_fixer' does not exist`): профиль `GooglevideoWS` приведён в точное соответствие с поставляемым релизом `Flowseal/zapret2 2.0.0` (`--lua-init=@wssize-compensate.lua` + `--lua-init=@wssize-retry.lua`, функции `wssize_first_retry` + `wssize_compensate` + `wssize:wsize=1:scale=1`).
+* Добавлен постоянный автотест `every_lua_desync_function_and_blob_exists_in_bundled_zapret_lua`, который проверяет существование каждой Lua-функции и каждого blob-файла во всех 6 стратегиях × 4 режимах YouTube WS.
+
 ## [1.0.1] - 2026-12-19
 
 ### Добавлено и улучшено (Логотип, Zero-Config, HTTP/2 DoH и Установщик `.exe`)

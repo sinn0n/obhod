@@ -79,7 +79,7 @@
 | **Этап 2** | Автоподбор под провайдера, TLS-SNI/STUN пинг, 7-точечная диагностика, автофикс и `Game-Safe Guard` | Готово | `backup/stage-2-autofix` | `v0.2.0-stage2` |
 | **Этап 3** | Контур Antigravity (Windows NRPT, HTTP/2 DoH Smart-DNS, HTTP CONNECT прокси без MITM, совместимость с AI Unlocker) | Готово | `backup/stage-3-antigravity` | `v0.3.0-stage3` |
 | **Этап 4** | Фоновая служба Windows (SCM), Named Pipe IPC, нативное окно `eframe/egui`, иконка в трее и автозапуск | Готово | `backup/stage-4-gui-tray` | `v0.4.0-stage4` |
-| **Этап 5** | Горячие обновления с GitHub + зеркало jsDelivr CDN, установщик `Obhod_setup.exe`, логотип и нулевая настройка | Готово | `backup/stage-5-release` | `v1.0.1` |
+| **Этап 5** | Горячие обновления с GitHub + зеркало jsDelivr CDN, установщик `Obhod_setup.exe`, логотип и нулевая настройка | Готово | `backup/stage-5-release` | `v1.0.2` |
 
 ---
 

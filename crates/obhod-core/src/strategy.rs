@@ -362,6 +362,10 @@ pub fn compile_winws_command(
         args.push("--ipcache-hostname=1".to_string());
         args.push(format!(
             "--lua-init=@{}",
+            lua_dir.join("wssize-compensate.lua").display()
+        ));
+        args.push(format!(
+            "--lua-init=@{}",
             lua_dir.join("wssize-retry.lua").display()
         ));
         if p.youtube_ws_mode == YoutubeWsMode::WsFake {
@@ -402,15 +406,18 @@ pub fn compile_winws_command(
         "--import=i".to_string(),
     ]);
 
-    // Optional YouTube WS rule
+    // Optional YouTube WS rule (Flowseal 2.0.0 / zapret2 compatible)
     if youtube_ws_active {
         let mut s = vec![
             "--name=GooglevideoWS".to_string(),
             "--filter-tcp=443".to_string(),
             "--hostlist-domains=googlevideo.com".to_string(),
             "--payload=all".to_string(),
+            "--in-range=-s1".to_string(),
             "--lua-desync=wssize_first_retry".to_string(),
-            "--lua-desync=wssize_fixer:wsize=1:scale=1".to_string(),
+            "--lua-desync=wssize_compensate".to_string(),
+            "--in-range=x".to_string(),
+            "--lua-desync=wssize:wsize=1:scale=1".to_string(),
             "--payload=tls_client_hello".to_string(),
         ];
         match p.youtube_ws_mode {
@@ -734,6 +741,112 @@ mod tests {
         let spec_no_discord = compile_winws_command(&paths, &no_discord, Some("general")).unwrap();
         assert!(!spec_no_discord.args.iter().any(|a| a == "--name=Discord Voice"));
         assert_eq!(spec_no_discord.summary.hosts_entry_count, 0);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn every_lua_desync_function_and_blob_exists_in_bundled_zapret_lua() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let bundle_dir = manifest_dir.parent().unwrap().parent().unwrap().join("bundle");
+        if !bundle_dir.join("configs").join("strategies.json").is_file() {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("obhod_lua_verify_{nanos}"));
+        let paths = ObhodPaths {
+            bundle_dir: bundle_dir.clone(),
+            data_dir: data_dir.clone(),
+        };
+
+        // Parse all blob names declared in `blobs.lua`
+        let blobs_lua = fs::read_to_string(paths.zapret_lua_dir().join("blobs.lua")).unwrap();
+        let mut base_blobs: BTreeSet<String> = [
+            "fake_default_tls",
+            "fake_default_http",
+            "fake_default_quic",
+            "fake_default_dns",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for line in blobs_lua.lines() {
+            let trimmed = line.trim();
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                if rhs.contains(".bin") {
+                    let key = lhs.trim();
+                    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        base_blobs.insert(key.to_string());
+                    }
+                }
+            }
+        }
+
+        let catalog = load_strategies_catalog(&paths).unwrap();
+        let ws_modes = [
+            YoutubeWsMode::Disabled,
+            YoutubeWsMode::WsDisorder,
+            YoutubeWsMode::WsDisorder2,
+            YoutubeWsMode::WsFake,
+        ];
+
+        for st in &catalog.strategies {
+            for &ws_mode in &ws_modes {
+                let mut settings = AppSettings::default();
+                settings.profiles.youtube_ws_mode = ws_mode;
+                let spec = compile_winws_command(&paths, &settings, Some(&st.id)).unwrap();
+
+                // Collect every global Lua function from ONLY the `--lua-init=@...` files loaded by this command
+                let mut loaded_funcs = BTreeSet::new();
+                let mut loaded_blobs = base_blobs.clone();
+                for arg in &spec.args {
+                    if let Some(lua_path) = arg.strip_prefix("--lua-init=@") {
+                        let content = fs::read_to_string(lua_path).unwrap_or_else(|e| {
+                            panic!("missing lua file {lua_path} for strategy {}: {e}", st.id)
+                        });
+                        for line in content.lines() {
+                            if let Some(rest) = line.trim_start().strip_prefix("function ") {
+                                if let Some((fname, _)) = rest.split_once('(') {
+                                    loaded_funcs.insert(fname.trim().to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(blob_def) = arg.strip_prefix("--blob=") {
+                        if let Some((bname, _)) = blob_def.split_once(':') {
+                            loaded_blobs.insert(bname.trim().to_string());
+                        }
+                    }
+                }
+
+                // Verify every `--lua-desync=` function and blob reference
+                for arg in &spec.args {
+                    if let Some(expr) = arg.strip_prefix("--lua-desync=") {
+                        let mut parts = expr.split(':');
+                        let fn_name = parts.next().unwrap();
+                        assert!(
+                            loaded_funcs.contains(fn_name),
+                            "strategy '{}' (ws={ws_mode:?}) references missing Lua desync function '{fn_name}'",
+                            st.id
+                        );
+                        for kv in parts {
+                            for prefix in ["blob=", "seqovl_pattern=", "pattern="] {
+                                if let Some(bname) = kv.strip_prefix(prefix) {
+                                    assert!(
+                                        loaded_blobs.contains(bname),
+                                        "strategy '{}' (ws={ws_mode:?}) references unknown blob '{bname}' in '{arg}'",
+                                        st.id
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&data_dir);
     }
