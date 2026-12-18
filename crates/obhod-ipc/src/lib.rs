@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Top-level user configuration persisted to `settings.json`.
@@ -8,6 +10,10 @@ pub struct AppSettings {
     pub enabled: bool,
     /// Active zapret2 strategy id (e.g. "general", "alt", "alt4", "alt11", "fake-tls-auto", "simple-fake").
     pub strategy_id: String,
+    /// Remembered winning strategy per network fingerprint (hashed gateway/interface).
+    pub network_strategies: BTreeMap<String, String>,
+    /// Run quick smoke check & automatic strategy fallback right after start.
+    pub auto_fix_on_start: bool,
     /// Enabled high-level service profiles.
     pub profiles: ServiceProfiles,
     /// Apex Legends / GameFilter tuning options.
@@ -23,6 +29,8 @@ impl Default for AppSettings {
         Self {
             enabled: true,
             strategy_id: "general".to_string(),
+            network_strategies: BTreeMap::new(),
+            auto_fix_on_start: true,
             profiles: ServiceProfiles::default(),
             apex: ApexOptions::default(),
             discord: DiscordOptions::default(),
@@ -174,7 +182,100 @@ pub struct ServiceStatus {
     pub active_strategy: Option<String>,
     pub hosts_applied: bool,
     pub tcp_timestamps_enabled: Option<bool>,
+    pub apex_game_running: bool,
+    pub eac_paused: bool,
+    pub network_fingerprint: String,
+    pub last_autofix_summary: Option<String>,
+    pub antigravity_active: bool,
+    pub antigravity_route: Option<String>,
+    pub antigravity_proxy_port: Option<u16>,
     pub warnings: Vec<String>,
+}
+
+/// Live latency/jitter probe for a single service endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PingSample {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub ok: bool,
+    pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    pub baseline_ms: Option<u32>,
+    pub delta_ms: Option<i32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeTargetResult {
+    pub service: String,
+    pub target: String,
+    pub ok: bool,
+    pub rtt_ms: Option<u32>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrategyTestResult {
+    pub strategy_id: String,
+    pub strategy_name: String,
+    pub passed: usize,
+    pub total: usize,
+    pub discord_ok: bool,
+    pub apex_ok: bool,
+    pub youtube_ok: bool,
+    pub avg_rtt_ms: Option<u32>,
+    pub probes: Vec<ProbeTargetResult>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiagnosticSeverity {
+    Ok,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticItem {
+    pub id: String,
+    pub title: String,
+    pub severity: DiagnosticSeverity,
+    pub detail: String,
+    pub fix_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticsReport {
+    pub items: Vec<DiagnosticItem>,
+    pub pings: Vec<PingSample>,
+    pub network_fingerprint: String,
+    pub vpn_detected: Option<String>,
+    pub apex_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutofixReport {
+    pub active_strategy_id: String,
+    pub smoke_ok: bool,
+    pub applied_fixes: Vec<String>,
+    pub manual_hints: Vec<DiagnosticItem>,
+    pub probes: Vec<ProbeTargetResult>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserListsSnapshot {
+    pub domains: Vec<String>,
+    pub exclude_domains: Vec<String>,
+    pub ipset: Vec<String>,
+    pub exclude_ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessEndpointInfo {
+    pub pid: u32,
+    pub process_name: String,
+    pub remote_ips: Vec<String>,
 }
 
 /// Integrity verification summary for bundled zapret2 files.
@@ -214,7 +315,18 @@ pub enum IpcRequest {
     VerifyBundle,
     Start { strategy_id: Option<String> },
     Stop,
+    PauseForEac,
+    ResumeFromEac,
     RollbackAll,
+    RunAutoTest,
+    RunDiagnostics,
+    MeasurePing,
+    GetUserLists,
+    SaveUserLists(UserListsSnapshot),
+    ListProcessEndpoints,
+    ClearDiscordCache,
+    CheckUpdates,
+    ApplyConfigUpdate,
 }
 
 /// JSON-RPC response envelope exchanged over `\\.\pipe\obhod-ipc`.
@@ -222,9 +334,16 @@ pub enum IpcRequest {
 #[serde(tag = "status", content = "data", rename_all = "snake_case")]
 pub enum IpcResponse {
     Ok,
+    Message(String),
     Status(ServiceStatus),
     Settings(AppSettings),
     Strategies(Vec<StrategySummary>),
     Integrity(IntegrityReport),
+    Autofix(AutofixReport),
+    AutoTest(Vec<StrategyTestResult>),
+    Diagnostics(DiagnosticsReport),
+    Pings(Vec<PingSample>),
+    UserLists(UserListsSnapshot),
+    ProcessEndpoints(Vec<ProcessEndpointInfo>),
     Error { message: String },
 }

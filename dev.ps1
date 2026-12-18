@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "run", "stop", "rollback")]
+    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "auto-test", "run", "stop", "rollback")]
     [string]$Action = "verify",
 
     [Parameter(Position = 1)]
@@ -29,7 +29,20 @@ switch ($Action) {
     "release" { cargo build --workspace --release; exit $LASTEXITCODE }
     "verify"  { Ensure-Built; & $exe verify; exit $LASTEXITCODE }
     "list"    { Ensure-Built; & $exe list-strategies; exit $LASTEXITCODE }
-    "status"  { Ensure-Built; & $exe status; exit $LASTEXITCODE }
+    "status"    { Ensure-Built; & $exe status; exit $LASTEXITCODE }
+    "diagnose"  { Ensure-Built; & $exe diagnose; exit $LASTEXITCODE }
+    "ping"      { Ensure-Built; & $exe ping; exit $LASTEXITCODE }
+    "processes" { Ensure-Built; & $exe processes; exit $LASTEXITCODE }
+    "auto-test" {
+        Ensure-Built
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) {
+            Start-Process -FilePath $exe -ArgumentList "auto-test" -WorkingDirectory $PSScriptRoot -Verb RunAs
+            exit 0
+        }
+        & $exe auto-test
+        exit $LASTEXITCODE
+    }
     "dry-run" {
         Ensure-Built
         if ($Strategy) { & $exe dry-run --strategy $Strategy } else { & $exe dry-run }

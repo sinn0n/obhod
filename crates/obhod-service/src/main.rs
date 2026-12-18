@@ -1,34 +1,42 @@
+mod auto_tester;
+mod autofix;
+mod watchdog;
 mod windivert;
 mod zapret_runner;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use obhod_core::checksum::verify_zapret_bundle;
 use obhod_core::config::load_settings;
+use obhod_core::diagnostics::{
+    clear_discord_cache, is_apex_running, list_process_remote_endpoints, run_diagnostics,
+};
 use obhod_core::hosts::{has_managed_block, remove_hosts_block, system_hosts_path};
+use obhod_core::netif::current_network_context;
 use obhod_core::paths::ObhodPaths;
+use obhod_core::ping::measure_standard_pings;
 use obhod_core::strategy::{compile_winws_command, list_strategy_summaries};
-use obhod_ipc::ServiceStatus;
-use tracing::{error, info, warn};
+use obhod_ipc::{DiagnosticSeverity, ServiceStatus};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::auto_tester::run_strategy_auto_test;
+use crate::autofix::start_with_autofix;
+use crate::watchdog::run_supervised_loop;
 use crate::windivert::{
     check_tcp_timestamps, clean_unload_windivert, find_winws_pids, flush_dns_cache, is_elevated,
     query_windivert_state,
 };
-use crate::zapret_runner::ZapretRunner;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "obhod-service",
     version,
-    about = "Obhod DPI Engine & Windows Service (Этап 1: Discord + Apex Legends + YouTube)"
+    about = "Obhod DPI Engine & Windows Service (Discord + Apex Legends + YouTube + Antigravity)"
 )]
 struct Cli {
     /// Override path to `bundle` directory.
@@ -54,18 +62,38 @@ enum Commands {
         #[arg(long)]
         strategy: Option<String>,
     },
-    /// Show live status of winws2, WinDivert driver, hosts block, and TCP timestamps.
+    /// Show live status of winws2, WinDivert driver, hosts block, TCP Timestamps, and Apex guard.
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// Run DPI bypass in foreground console mode (requires Administrator; Ctrl+C cleanly unloads WinDivert).
+    /// Run 7-point self-diagnostics and live ping check (no admin required).
+    Diagnose {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure live RTT & jitter to Apex/EA, Cloudflare, Discord, and YouTube.
+    Ping,
+    /// List running apps with external IPv4 endpoints (helper for custom game lists).
+    Processes,
+    /// Clear Discord desktop cache directories safely.
+    ClearDiscordCache,
+    /// Auto-test strategies against your ISP and save the best one (requires Administrator).
+    AutoTest {
+        /// Test every strategy even after finding a 100% working one.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Run DPI bypass with Startup Auto-Fix and Game-Safe Watchdog (requires Administrator).
     Run {
         #[arg(long)]
         strategy: Option<String>,
         /// Do not modify Windows hosts file during this session.
         #[arg(long)]
         no_hosts: bool,
+        /// Skip fast post-start smoke check & auto-fallback.
+        #[arg(long)]
+        no_autofix: bool,
     },
     /// Stop winws2 and cleanly unload WinDivert driver (requires Administrator).
     Stop,
@@ -89,7 +117,16 @@ fn main() -> Result<()> {
         Commands::ListStrategies => cmd_list_strategies(&paths),
         Commands::DryRun { strategy } => cmd_dry_run(&paths, strategy.as_deref()),
         Commands::Status { json } => cmd_status(&paths, json),
-        Commands::Run { strategy, no_hosts } => cmd_run(&paths, strategy.as_deref(), !no_hosts),
+        Commands::Diagnose { json } => cmd_diagnose(&paths, json),
+        Commands::Ping => cmd_ping(),
+        Commands::Processes => cmd_processes(),
+        Commands::ClearDiscordCache => cmd_clear_discord_cache(),
+        Commands::AutoTest { all } => cmd_auto_test(&paths, all),
+        Commands::Run {
+            strategy,
+            no_hosts,
+            no_autofix,
+        } => cmd_run(&paths, strategy.as_deref(), !no_hosts, !no_autofix),
         Commands::Stop => cmd_stop(),
         Commands::Rollback => cmd_rollback(),
     }
@@ -119,7 +156,6 @@ fn cmd_verify(paths: &ObhodPaths) -> Result<()> {
     let strategies = list_strategy_summaries(paths)?;
     println!("Стратегий  : {}", strategies.len());
 
-    // Verify every single bundled strategy compiles cleanly
     for st in &strategies {
         let spec = compile_winws_command(paths, &settings, Some(&st.id))?;
         println!(
@@ -183,6 +219,8 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
     let hosts_applied = has_managed_block(&system_hosts_path()).unwrap_or(false);
     let tcp_ts = check_tcp_timestamps();
     let elevated = is_elevated();
+    let net_ctx = current_network_context();
+    let apex_running = is_apex_running();
 
     let mut warnings = Vec::new();
     if driver == obhod_ipc::DriverState::StopPending {
@@ -190,6 +228,9 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
     }
     if tcp_ts == Some(false) {
         warnings.push("TCP Timestamps отключены в Windows".to_string());
+    }
+    if let Some(ref vpn) = net_ctx.vpn_detected {
+        warnings.push(format!("Обнаружен активный VPN-адаптер: {vpn}"));
     }
 
     let status = ServiceStatus {
@@ -204,6 +245,13 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
         },
         hosts_applied,
         tcp_timestamps_enabled: tcp_ts,
+        apex_game_running: apex_running,
+        eac_paused: false,
+        network_fingerprint: net_ctx.fingerprint,
+        last_autofix_summary: None,
+        antigravity_active: false,
+        antigravity_route: None,
+        antigravity_proxy_port: None,
         warnings,
     };
 
@@ -215,6 +263,8 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
         println!("WinDivert     : {:?}", status.windivert_state);
         println!("hosts блок    : {}", status.hosts_applied);
         println!("TCP Timestamps: {:?}", status.tcp_timestamps_enabled);
+        println!("Apex запущен  : {} (Game-Safe Guard)", status.apex_game_running);
+        println!("Отпечаток сети: {}", status.network_fingerprint);
         if !status.warnings.is_empty() {
             println!("Предупреждения:");
             for w in &status.warnings {
@@ -225,9 +275,135 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_run(paths: &ObhodPaths, strategy_override: Option<&str>, allow_hosts: bool) -> Result<()> {
-    let settings = load_settings(paths)?;
-    let mut runner = ZapretRunner::start(paths, &settings, strategy_override, allow_hosts)?;
+fn cmd_diagnose(paths: &ObhodPaths, as_json: bool) -> Result<()> {
+    let report = run_diagnostics(paths);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "Сеть: {} | VPN: {} | Apex запущен: {}\n",
+        report.network_fingerprint,
+        report.vpn_detected.as_deref().unwrap_or("нет"),
+        report.apex_running
+    );
+    for item in &report.items {
+        let badge = match item.severity {
+            DiagnosticSeverity::Ok => "[OK]  ",
+            DiagnosticSeverity::Warning => "[WARN]",
+            DiagnosticSeverity::Error => "[ERR] ",
+        };
+        println!("{badge} {}: {}", item.title, item.detail);
+        if let Some(ref hint) = item.fix_hint {
+            println!("       -> Совет: {hint}");
+        }
+    }
+    println!("\nЗамеры пинга (TCP RTT / джиттер):");
+    print_pings(&report.pings);
+    Ok(())
+}
+
+fn cmd_ping() -> Result<()> {
+    let pings = measure_standard_pings(&[]);
+    print_pings(&pings);
+    Ok(())
+}
+
+fn print_pings(pings: &[obhod_ipc::PingSample]) {
+    for p in pings {
+        if p.ok {
+            println!(
+                "  [OK]  {:<16} ({}:{}) -> {} мс (джиттер ±{} мс)",
+                p.name,
+                p.host,
+                p.port,
+                p.rtt_ms.unwrap_or(0),
+                p.jitter_ms.unwrap_or(0)
+            );
+        } else {
+            println!(
+                "  [ERR] {:<16} ({}:{}) -> {}",
+                p.name,
+                p.host,
+                p.port,
+                p.error.as_deref().unwrap_or("нет ответа")
+            );
+        }
+    }
+}
+
+fn cmd_processes() -> Result<()> {
+    let list = list_process_remote_endpoints();
+    if list.is_empty() {
+        println!("Внешние сетевые подключения процессов не обнаружены.");
+        return Ok(());
+    }
+    for proc in list {
+        println!(
+            "  {:<28} (PID {:<6}) -> {}",
+            proc.process_name,
+            proc.pid,
+            proc.remote_ips.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn cmd_clear_discord_cache() -> Result<()> {
+    match clear_discord_cache() {
+        Ok(n) => println!("Очищено папок кэша Discord: {n}"),
+        Err(e) => bail!("Ошибка очистки кэша Discord: {e}"),
+    }
+    Ok(())
+}
+
+fn cmd_auto_test(paths: &ObhodPaths, test_all: bool) -> Result<()> {
+    if !is_elevated() {
+        bail!("Для автоподбора стратегий (запуска WinDivert) требуются права администратора.");
+    }
+    let mut settings = load_settings(paths)?;
+    let (results, winner) = run_strategy_auto_test(paths, &mut settings, test_all)?;
+
+    println!("\n=== Результаты автоподбора стратегий ===");
+    for r in &results {
+        println!(
+            "  {:<15} {}/{} | Discord:{} Apex:{} YouTube:{} | ср. RTT: {:?} мс",
+            r.strategy_id,
+            r.passed,
+            r.total,
+            yes_no(r.discord_ok),
+            yes_no(r.apex_ok),
+            yes_no(r.youtube_ok),
+            r.avg_rtt_ms
+        );
+    }
+    match winner {
+        Some(id) => println!("\nЛучшая стратегия сохранена для вашей сети: {id}"),
+        None => println!("\nНи одна стратегия не прошла проверки — проверьте DNS/антивирус (`diagnose`)."),
+    }
+    Ok(())
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "OK" } else { "NO" }
+}
+
+fn cmd_run(
+    paths: &ObhodPaths,
+    strategy_override: Option<&str>,
+    allow_hosts: bool,
+    enable_autofix: bool,
+) -> Result<()> {
+    let mut settings = load_settings(paths)?;
+    settings.auto_fix_on_start = enable_autofix;
+
+    let (runner, report) = start_with_autofix(paths, &mut settings, strategy_override, allow_hosts)?;
+    for fix in &report.applied_fixes {
+        info!("[Автофикс] {fix}");
+    }
+    for hint in &report.manual_hints {
+        warn!("[Диагностика] {}: {}", hint.title, hint.detail);
+    }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let flag_clone = Arc::clone(&stop_flag);
@@ -236,25 +412,14 @@ fn cmd_run(paths: &ObhodPaths, strategy_override: Option<&str>, allow_hosts: boo
     })?;
 
     info!(
-        strategy = %runner.spec().strategy_id,
+        strategy = %report.active_strategy_id,
+        smoke_ok = report.smoke_ok,
         pid = ?runner.pid(),
         log = %runner.log_path().display(),
-        "Obhod запущен! Нажмите Ctrl+C для чистой остановки и выгрузки WinDivert."
+        "Obhod запущен с Game-Safe Watchdog! Нажмите Ctrl+C для чистой остановки."
     );
 
-    while !stop_flag.load(Ordering::SeqCst) {
-        if !runner.is_alive() {
-            error!(
-                log = %runner.log_path().display(),
-                "Процесс winws2.exe неожиданно завершился!"
-            );
-            break;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-
-    info!("Получен сигнал остановки — выгружаю WinDivert и откатываю hosts...");
-    runner.stop(true);
+    run_supervised_loop(paths, &mut settings, runner, stop_flag);
     info!("Остановлено чисто. Драйвер WinDivert: {:?}", query_windivert_state());
     Ok(())
 }
