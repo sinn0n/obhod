@@ -1,6 +1,8 @@
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../../../assets/icon_64.png");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenWindow,
@@ -47,7 +49,7 @@ impl TrayController {
             .map_err(|e| e.to_string())?;
         menu.append(&item_quit).map_err(|e| e.to_string())?;
 
-        let icon = build_shield_icon(TrayColorState::Off)?;
+        let icon = build_tray_logo_icon(TrayColorState::Off)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Obhod — Discord · Apex Legends · Antigravity")
@@ -67,7 +69,7 @@ impl TrayController {
 
     pub fn update_state(&mut self, state: TrayColorState, tooltip: &str) {
         if state != self.last_state {
-            if let Ok(icon) = build_shield_icon(state) {
+            if let Ok(icon) = build_tray_logo_icon(state) {
                 let _ = self.tray.set_icon(Some(icon));
             }
             self.last_state = state;
@@ -94,43 +96,56 @@ impl TrayController {
     }
 }
 
-/// Generates a crisp 32x32 RGBA shield icon in memory (zero external icon dependency).
-fn build_shield_icon(state: TrayColorState) -> Result<Icon, String> {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let (r, g, b) = match state {
-        TrayColorState::Active => (34u8, 197u8, 94u8),    // emerald green
-        TrayColorState::EacPaused => (245u8, 158u8, 11u8), // amber
-        TrayColorState::Off => (100u8, 116u8, 139u8),      // slate gray
+/// Decodes the embedded 64x64 Obhod logo PNG and overlays a crisp bottom-right status badge dot.
+fn build_tray_logo_icon(state: TrayColorState) -> Result<Icon, String> {
+    let img = image::load_from_memory(EMBEDDED_LOGO_PNG)
+        .map_err(|e| format!("PNG decode: {e}"))?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    let mut rgba = img.into_raw();
+
+    let (dr, dg, db) = match state {
+        TrayColorState::Active => (34u8, 197u8, 94u8),
+        TrayColorState::EacPaused => (245u8, 158u8, 11u8),
+        TrayColorState::Off => (148u8, 163u8, 184u8),
     };
 
-    for y in 0..size {
-        for x in 0..size {
-            let fx = (x as f32 - 15.5) / 14.0;
-            let fy = (y as f32 - 15.5) / 14.0;
-            let in_shield = if fy < 0.0 {
-                fx.abs() <= 0.85 && fy >= -0.88
-            } else {
-                let max_x = 0.85 * (1.0 - fy * 0.92).max(0.0);
-                fx.abs() <= max_x && fy <= 0.92
-            };
-            let idx = (y * size + x) * 4;
-            if in_shield {
-                let border = (fx.abs() > 0.72 && fy < 0.0) || fy < -0.76;
-                if border {
-                    rgba[idx] = 240;
-                    rgba[idx + 1] = 248;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = r;
-                    rgba[idx + 1] = g;
-                    rgba[idx + 2] = b;
-                    rgba[idx + 3] = 255;
-                }
+    // Draw a crisp status dot in the bottom-right corner
+    let cx = (w as f32) * 0.78;
+    let cy = (h as f32) * 0.78;
+    let r_outer = (w as f32) * 0.21;
+    let r_inner = (w as f32) * 0.15;
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * w + x) * 4) as usize;
+            if dist <= r_inner {
+                rgba[idx] = dr;
+                rgba[idx + 1] = dg;
+                rgba[idx + 2] = db;
+                rgba[idx + 3] = 255;
+            } else if dist <= r_outer {
+                rgba[idx] = 15;
+                rgba[idx + 1] = 23;
+                rgba[idx + 2] = 42;
+                rgba[idx + 3] = 255;
             }
         }
     }
 
-    Icon::from_rgba(rgba, size as u32, size as u32).map_err(|e| e.to_string())
+    Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
+}
+
+/// Builds an `egui::IconData` for the native Windows titlebar and taskbar icon.
+pub fn build_window_icon() -> Option<eframe::egui::IconData> {
+    let img = image::load_from_memory(EMBEDDED_LOGO_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }

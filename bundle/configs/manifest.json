@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "config_version": "2026.12.19-1",
+  "config_version": "2026.12.19-2",
   "zapret_upstream": "Flowseal/zapret-discord-youtube@2.0.0",
   "profiles": ["discord", "apex", "youtube"]
 }

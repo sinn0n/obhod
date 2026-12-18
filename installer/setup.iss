@@ -1,8 +1,8 @@
 ; Obhod Windows 10/11 Installer Script (Inno Setup 6)
-; Builds Obhod_setup-<version>.exe from `dist/portable/`
+; Builds Obhod_setup.exe from `dist/portable/`
 
 #define MyAppName "Obhod"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "sinn0n"
 #define MyAppURL "https://github.com/sinn0n/obhod"
 #define MyAppExeName "obhod-ui.exe"
@@ -18,8 +18,10 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
+SetupIconFile=..\assets\icon.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 OutputDir=..\dist
-OutputBaseFilename=Obhod_setup-{#MyAppVersion}
+OutputBaseFilename=Obhod_setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -36,6 +38,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Запускать значок Obhod в трее при входе в Windows"; GroupDescription: "Автозапуск"
+Name: "defenderexcl"; Description: "Добавить папку Obhod в исключения Windows Defender (чтобы не удалялся драйвер WinDivert)"; GroupDescription: "Антивирус"
 
 [Files]
 Source: "..\dist\portable\obhod-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,10 +51,11 @@ Name: "{group}\Удалить {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ObhodUI"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ObhodUI"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\obhod-service.exe"; Parameters: "--bundle-dir ""{app}\bundle"" --data-dir ""{commonappdata}\Obhod"" install-service"; StatusMsg: "Установка фоновой службы ObhodService..."; Flags: runhidden waituntilterminated
+Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""Add-MpPreference -ExclusionPath '{app}'"""; StatusMsg: "Добавление папки в исключения Windows Defender..."; Flags: runhidden waituntilterminated; Tasks: defenderexcl
+Filename: "{app}\obhod-service.exe"; Parameters: "--bundle-dir ""{app}\bundle"" --data-dir ""{commonappdata}\Obhod"" install-service"; StatusMsg: "Установка и запуск службы ObhodService..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Запустить {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]

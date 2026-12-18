@@ -18,7 +18,7 @@ use obhod_ipc::{
 
 use crate::antigravity_launch::launch_antigravity_with_proxy;
 use crate::pipe_client::send_request;
-use crate::tray::{TrayAction, TrayColorState, TrayController};
+use crate::tray::{build_window_icon, TrayAction, TrayColorState, TrayController};
 use crate::win_helpers::{
     is_autostart_enabled, launch_service_elevated, set_autostart, SingleInstanceGuard,
 };
@@ -411,7 +411,9 @@ impl ObhodApp {
 
         ui.vertical_centered(|ui| {
             ui.add_space(6.0);
-            let (btn_text, btn_color) = if eac_paused {
+            let (btn_text, btn_color) = if !self.service_online {
+                ("УСТАНОВИТЬ И ВКЛЮЧИТЬ (1 КЛИК)", Color32::from_rgb(37, 99, 235))
+            } else if eac_paused {
                 ("ПАУЗА ДЛЯ EAC — ВОЗОБНОВИТЬ", Color32::from_rgb(217, 119, 6))
             } else if is_running {
                 ("●  ВКЛЮЧЕНО  (нажмите, чтобы выключить)", Color32::from_rgb(22, 163, 74))
@@ -422,16 +424,31 @@ impl ObhodApp {
             let btn = egui::Button::new(RichText::new(btn_text).size(16.0).strong().color(Color32::WHITE))
                 .fill(btn_color)
                 .corner_radius(CornerRadius::same(12))
-                .min_size(Vec2::new(340.0, 50.0));
+                .min_size(Vec2::new(360.0, 52.0));
 
-            if ui.add_enabled(self.service_online && !self.busy, btn).clicked() {
-                self.busy = true;
-                if eac_paused {
-                    self.dispatch(IpcRequest::ResumeFromEac);
-                } else if is_running {
-                    self.dispatch(IpcRequest::Stop);
+            if ui.add_enabled(!self.busy, btn).clicked() {
+                if !self.service_online {
+                    match launch_service_elevated("install-service") {
+                        Ok(_) => {
+                            let _ = set_autostart(true);
+                            self.autostart_enabled = true;
+                            self.banner = Some((
+                                "Устанавливаю и запускаю службу ObhodService (подтвердите 1 раз окно Windows)..."
+                                    .to_string(),
+                                false,
+                            ));
+                        }
+                        Err(e) => self.banner = Some((e, true)),
+                    }
                 } else {
-                    self.dispatch(IpcRequest::Start { strategy_id: None });
+                    self.busy = true;
+                    if eac_paused {
+                        self.dispatch(IpcRequest::ResumeFromEac);
+                    } else if is_running {
+                        self.dispatch(IpcRequest::Stop);
+                    } else {
+                        self.dispatch(IpcRequest::Start { strategy_id: None });
+                    }
                 }
             }
 
@@ -743,7 +760,7 @@ impl ObhodApp {
     }
 
     fn render_diagnostics(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     self.service_online && !self.busy,
@@ -753,6 +770,15 @@ impl ObhodApp {
             {
                 self.busy = true;
                 self.dispatch(IpcRequest::RunDiagnostics);
+            }
+            if ui
+                .button("Добавить папку в исключения Windows Defender")
+                .clicked()
+            {
+                match launch_service_elevated("add-defender-exclusion") {
+                    Ok(m) => self.banner = Some((m, false)),
+                    Err(e) => self.banner = Some((e, true)),
+                }
             }
             if ui
                 .add_enabled(
@@ -994,12 +1020,17 @@ fn main() -> eframe::Result {
     };
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Obhod — Discord · Apex Legends · Antigravity")
+        .with_inner_size([720.0, 560.0])
+        .with_min_inner_size([620.0, 480.0])
+        .with_visible(!start_minimized);
+    if let Some(icon) = build_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Obhod — Discord · Apex Legends · Antigravity")
-            .with_inner_size([720.0, 560.0])
-            .with_min_inner_size([620.0, 480.0])
-            .with_visible(!start_minimized),
+        viewport,
         ..Default::default()
     };
 

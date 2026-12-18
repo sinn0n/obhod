@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "gate_hosts": [
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
@@ -11,28 +11,28 @@
   ],
   "providers": [
     {
+      "name": "dns-ai.ru",
+      "doh_url": "https://dns.dns-ai.ru/dns-query",
+      "enabled": true,
+      "note": "Primary free HTTP/2 DoH Smart-DNS for Google AI / Antigravity"
+    },
+    {
       "name": "comss-east",
       "ipv4": "83.220.169.155",
       "enabled": true,
-      "note": "Public Comss Smart-DNS (primary)"
+      "note": "Public Comss Smart-DNS (UDP fallback)"
     },
     {
       "name": "comss-west",
       "ipv4": "212.109.195.93",
       "enabled": true,
-      "note": "Public Comss Smart-DNS (secondary)"
+      "note": "Public Comss Smart-DNS secondary (UDP fallback)"
     },
     {
       "name": "xbox-dns-ru",
       "ipv4": "176.99.11.77",
       "enabled": true,
-      "note": "Public Xbox-DNS Smart-DNS (primary)"
-    },
-    {
-      "name": "xbox-dns-ru-2",
-      "ipv4": "80.78.247.254",
-      "enabled": true,
-      "note": "Public Xbox-DNS Smart-DNS (secondary)"
+      "note": "Public Xbox-DNS Smart-DNS (UDP fallback)"
     }
   ]
 }

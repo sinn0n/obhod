@@ -136,6 +136,8 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Add Obhod folder to Windows Defender exclusions (requires Administrator).
+    AddDefenderExclusion,
 }
 
 fn main() -> Result<()> {
@@ -173,6 +175,7 @@ fn main() -> Result<()> {
         Commands::UninstallService => uninstall_windows_service(),
         Commands::CheckUpdates => cmd_check_updates(&paths),
         Commands::UpdateConfigs { force } => cmd_update_configs(&paths, force),
+        Commands::AddDefenderExclusion => cmd_add_defender_exclusion(&paths),
     }
 }
 
@@ -573,4 +576,32 @@ fn cmd_update_configs(paths: &ObhodPaths, force: bool) -> Result<()> {
     println!("Было -> Стало  : {} -> {}", rep.previous_version, rep.remote_version);
     println!("Обновлено      : {} ({} файлов)", rep.updated, rep.files_updated.len());
     Ok(())
+}
+
+fn cmd_add_defender_exclusion(paths: &ObhodPaths) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    if !is_elevated() {
+        bail!("Для добавления исключения Windows Defender требуются права администратора.");
+    }
+    let root = paths
+        .bundle_dir
+        .parent()
+        .unwrap_or(&paths.bundle_dir)
+        .display()
+        .to_string()
+        .replace('\'', "''");
+    let script = format!("Add-MpPreference -ExclusionPath '{root}'");
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .output()?;
+    if out.status.success() {
+        println!("Папка '{root}' добавлена в исключения Windows Defender.");
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        bail!("Не удалось добавить исключение Defender: {}", err.trim())
+    }
 }

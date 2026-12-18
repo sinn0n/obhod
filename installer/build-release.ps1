@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.0.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +11,7 @@ if (Test-Path $cargoBin) { $env:PATH = "$cargoBin;$env:PATH" }
 
 Set-Location $repoRoot
 
-Write-Host "=== 1. Building release binaries ===" -ForegroundColor Cyan
+Write-Host "=== 1. Building release binaries (v$Version) ===" -ForegroundColor Cyan
 cargo build --workspace --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -26,7 +26,6 @@ Copy-Item (Join-Path $repoRoot "bundle") (Join-Path $portableDir "bundle") -Recu
 Copy-Item (Join-Path $repoRoot "LICENSE") $portableDir -Force
 Copy-Item (Join-Path $repoRoot "README.md") $portableDir -Force
 
-# Quick portable launcher helper for friends
 $quickStart = @"
 @echo off
 start "" "%~dp0obhod-ui.exe"
@@ -34,22 +33,25 @@ start "" "%~dp0obhod-ui.exe"
 [System.IO.File]::WriteAllText((Join-Path $portableDir "Start-Obhod.cmd"), $quickStart, (New-Object System.Text.UTF8Encoding $false))
 
 Write-Host "=== 2. Packaging portable ZIP ===" -ForegroundColor Cyan
-$zipPath = Join-Path $distDir "Obhod-v$Version-win64-portable.zip"
+$zipPath = Join-Path $distDir "Obhod-win64-portable.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path "$portableDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
 
-# Optional: compile Inno Setup installer if ISCC.exe is installed
-$iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
-if (-not $iscc) {
-    $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (Test-Path $defaultIscc) { $iscc = Get-Item $defaultIscc }
-}
-if ($iscc) {
-    Write-Host "=== 3. Compiling Inno Setup installer ===" -ForegroundColor Cyan
-    & $iscc.FullName (Join-Path $PSScriptRoot "setup.iss")
+Write-Host "=== 3. Compiling Inno Setup installer (Obhod_setup.exe) ===" -ForegroundColor Cyan
+$isccCandidates = @(
+    (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) }
+
+$isccPath = $isccCandidates | Select-Object -First 1
+if ($isccPath) {
+    Write-Host "Using ISCC: $isccPath" -ForegroundColor Green
+    & $isccPath (Join-Path $PSScriptRoot "setup.iss")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
-    Write-Host "=== 3. ISCC.exe not found (skipping .exe installer; portable ZIP ready) ===" -ForegroundColor Yellow
+    Write-Host "ISCC.exe not found; skipping .exe installer." -ForegroundColor Yellow
 }
 
 Write-Host "=== 4. Generating SHA256SUMS.txt ===" -ForegroundColor Cyan
