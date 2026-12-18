@@ -453,6 +453,30 @@ impl ObhodApp {
             self.dispatch_ipc(IpcRequest::UpdateSettings(self.settings.clone()));
         }
     }
+
+    fn trigger_stop_conflicts(&mut self) {
+        let include_ai = self.settings.stop_ai_unlocker_with_conflicts;
+        if self.service_online {
+            self.busy = true;
+            self.banner = Some((
+                "Останавливаю сторонние VPN, обходчики и очищаю кэш DNS...".to_string(),
+                false,
+            ));
+            self.dispatch_ipc(IpcRequest::StopConflicts {
+                include_ai_unlocker: include_ai,
+            });
+        } else {
+            let cmd = if include_ai {
+                "stop-conflicts"
+            } else {
+                "stop-conflicts --keep-ai-unlocker"
+            };
+            match launch_service_elevated(cmd) {
+                Ok(m) => self.banner = Some((m, false)),
+                Err(e) => self.banner = Some((e, true)),
+            }
+        }
+    }
 }
 
 fn handle_ipc_task(req: IpcRequest, tx_ev: &Sender<WorkerEvent>) -> Option<WorkerEvent> {
@@ -465,6 +489,42 @@ fn handle_ipc_task(req: IpcRequest, tx_ev: &Sender<WorkerEvent>) -> Option<Worke
         Ok(IpcResponse::AutoTest(r)) => Some(WorkerEvent::AutoTest(r)),
         Ok(IpcResponse::UserLists(u)) => Some(WorkerEvent::UserLists(u)),
         Ok(IpcResponse::ProcessEndpoints(p)) => Some(WorkerEvent::Processes(p)),
+        Ok(IpcResponse::ConflictsStopped(rep)) => {
+            let mut parts = Vec::new();
+            if !rep.stopped_services.is_empty() {
+                parts.push(format!("службы: {}", rep.stopped_services.join(", ")));
+            }
+            if !rep.stopped_processes.is_empty() {
+                parts.push(format!("процессы: {}", rep.stopped_processes.join(", ")));
+            }
+            if rep.removed_external_nrpt > 0 {
+                parts.push(format!("снято NRPT: {}", rep.removed_external_nrpt));
+            }
+            if rep.reset_winhttp_proxy {
+                parts.push("сброшен WinHTTP-прокси".to_string());
+            }
+            let mut msg = if parts.is_empty() {
+                "Мешающие сторонние VPN и обходчики не найдены — сеть уже чистая.".to_string()
+            } else {
+                format!("Отключено: {}.", parts.join(" · "))
+            };
+            if rep.antigravity_restarted {
+                msg.push_str(" Контур Antigravity переведён на Obhod.");
+            }
+            let has_warn = !rep.warnings.is_empty();
+            if has_warn {
+                msg.push_str(&format!(" ({})", rep.warnings.join("; ")));
+            }
+            let _ = tx_ev.send(WorkerEvent::Banner(msg, has_warn));
+            if let Ok(IpcResponse::Status(st)) = send_request(&IpcRequest::GetStatus) {
+                let _ = tx_ev.send(WorkerEvent::Status(st));
+            }
+            if let Ok(IpcResponse::Pings(p)) = send_request(&IpcRequest::MeasurePing) {
+                Some(WorkerEvent::Pings(p))
+            } else {
+                None
+            }
+        }
         Ok(IpcResponse::ReleaseInfo(info)) => {
             Some(WorkerEvent::ReleaseStatus { info, manual: true })
         }
@@ -586,33 +646,62 @@ impl eframe::App for ObhodApp {
                     ui.add_space(10.0);
                 }
 
-                // Service Warnings Banner (e.g. Active VPN detected — explains ping spike & conflicts)
-                if let Some(warnings) = self.status.as_ref().map(|s| s.warnings.clone()) {
-                    if !warnings.is_empty() {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(66, 32, 6))
-                            .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                for w in &warnings {
-                                    ui.colored_label(
-                                        Color32::from_rgb(253, 224, 71),
-                                        RichText::new(format!("⚠ {w}")).size(12.5).strong(),
-                                    );
-                                    if w.contains("VPN") {
+                // Service Warnings & Active Conflicts Banner (VPN / DPI tools / AI Unlocker)
+                let warnings = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.warnings.clone())
+                    .unwrap_or_default();
+                let conflicts = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.conflicts_detected.clone())
+                    .unwrap_or_default();
+                if !warnings.is_empty() || !conflicts.is_empty() {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(66, 32, 6))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    for w in &warnings {
+                                        ui.colored_label(
+                                            Color32::from_rgb(253, 224, 71),
+                                            RichText::new(format!("⚠ {w}")).size(12.5).strong(),
+                                        );
+                                    }
+                                    if !conflicts.is_empty() {
                                         ui.label(
-                                            RichText::new(
-                                                "Пока включён сторонний VPN, трафик игр идёт через VPN-сервер (пинг растёт!) и может конфликтовать с Obhod и Antigravity. Выключите сторонний VPN для прямого пинга +0 мс.",
-                                            )
+                                            RichText::new(format!(
+                                                "Запущены сторонние подключения: {}. Они могут повышать пинг и мешать Obhod/Antigravity.",
+                                                conflicts.join(", ")
+                                            ))
                                             .size(12.0)
                                             .color(Color32::from_rgb(254, 240, 138)),
                                         );
                                     }
-                                }
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let kill_btn = egui::Button::new(
+                                            RichText::new("Отключить VPN и обходы")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(23, 23, 23)),
+                                        )
+                                        .fill(ACCENT_AMBER)
+                                        .corner_radius(CornerRadius::same(8));
+                                        if ui.add_enabled(!self.busy, kill_btn).clicked() {
+                                            self.trigger_stop_conflicts();
+                                        }
+                                    },
+                                );
                             });
-                        ui.add_space(10.0);
-                    }
+                        });
+                    ui.add_space(10.0);
                 }
 
                 // Feedback / Error Banner
@@ -1004,6 +1093,43 @@ impl ObhodApp {
                                     false,
                                 ));
                                 self.dispatch_ipc(IpcRequest::RunAutoTest);
+                            }
+
+                            let has_conflicts = self
+                                .status
+                                .as_ref()
+                                .is_some_and(|s| !s.conflicts_detected.is_empty());
+                            let clean_btn = egui::Button::new(
+                                RichText::new(if has_conflicts {
+                                    "Отключить сторонние VPN (●)"
+                                } else {
+                                    "Отключить сторонние VPN / обходы"
+                                })
+                                .size(12.0)
+                                .color(if has_conflicts {
+                                    Color32::from_rgb(253, 224, 71)
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                            )
+                            .fill(if has_conflicts {
+                                Color32::from_rgb(66, 32, 6)
+                            } else {
+                                Color32::from_rgb(20, 29, 46)
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if has_conflicts {
+                                    ACCENT_AMBER
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(190.0, 28.0));
+
+                            if ui.add_enabled(!self.busy, clean_btn).clicked() {
+                                self.trigger_stop_conflicts();
                             }
                         });
                     });
@@ -1571,6 +1697,15 @@ impl ObhodApp {
             }
             if ui
                 .add_enabled(
+                    !self.busy,
+                    egui::Button::new("Отключить сторонние VPN и обходы"),
+                )
+                .clicked()
+            {
+                self.trigger_stop_conflicts();
+            }
+            if ui
+                .add_enabled(
                     self.service_online && !self.busy,
                     egui::Button::new("Полный откат всех правил"),
                 )
@@ -1710,6 +1845,10 @@ impl ObhodApp {
             ui.checkbox(
                 &mut self.settings.antigravity.yield_to_external_unlocker,
                 "Автоматически уступать порты внешнему AI Unlocker (без конфликта)",
+            );
+            ui.checkbox(
+                &mut self.settings.stop_ai_unlocker_with_conflicts,
+                "По кнопке «Отключить сторонние VPN и обходы» также закрывать внешний AI Unlocker (передать Antigravity в Obhod)",
             );
         });
 

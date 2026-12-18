@@ -28,6 +28,8 @@ pub struct AppSettings {
     pub auto_fix_on_start: bool,
     /// Whether the user has already seen/dismissed the first-run quick guide banner.
     pub onboarding_completed: bool,
+    /// When clicking "Stop conflicting VPN/bypasses", also close external AI Unlocker so Obhod handles Antigravity natively.
+    pub stop_ai_unlocker_with_conflicts: bool,
     /// Enabled high-level service profiles.
     pub profiles: ServiceProfiles,
     /// Apex Legends / GameFilter tuning options.
@@ -47,6 +49,7 @@ impl Default for AppSettings {
             network_strategies: BTreeMap::new(),
             auto_fix_on_start: true,
             onboarding_completed: false,
+            stop_ai_unlocker_with_conflicts: true,
             profiles: ServiceProfiles::default(),
             apex: ApexOptions::default(),
             discord: DiscordOptions::default(),
@@ -206,6 +209,8 @@ pub struct ServiceStatus {
     pub antigravity_active: bool,
     pub antigravity_route: Option<String>,
     pub antigravity_proxy_port: Option<u16>,
+    #[serde(default)]
+    pub conflicts_detected: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -295,6 +300,17 @@ pub struct ProcessEndpointInfo {
     pub remote_ips: Vec<String>,
 }
 
+/// Result of stopping conflicting third-party VPNs, DPI bypass tools, and optionally AI Unlocker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictStopReport {
+    pub stopped_services: Vec<String>,
+    pub stopped_processes: Vec<String>,
+    pub removed_external_nrpt: usize,
+    pub reset_winhttp_proxy: bool,
+    pub antigravity_restarted: bool,
+    pub warnings: Vec<String>,
+}
+
 /// Structured GitHub release check result used for the in-app update banner and 1-click updater.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseStatus {
@@ -353,6 +369,7 @@ pub enum IpcRequest {
     SaveUserLists(UserListsSnapshot),
     ListProcessEndpoints,
     ClearDiscordCache,
+    StopConflicts { include_ai_unlocker: bool },
     CheckUpdates,
     ApplyConfigUpdate,
 }
@@ -373,6 +390,7 @@ pub enum IpcResponse {
     Pings(Vec<PingSample>),
     UserLists(UserListsSnapshot),
     ProcessEndpoints(Vec<ProcessEndpointInfo>),
+    ConflictsStopped(ConflictStopReport),
     ReleaseInfo(ReleaseStatus),
     Error { message: String },
 }

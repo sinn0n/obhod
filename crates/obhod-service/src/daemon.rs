@@ -22,6 +22,7 @@ use tracing::{error, info, warn};
 use crate::antigravity_router::AntigravityRouter;
 use crate::auto_tester::run_strategy_auto_test;
 use crate::autofix::start_with_autofix;
+use crate::conflicts::{detect_active_conflicts, stop_conflicting_software};
 use crate::windivert::{
     check_tcp_timestamps, clean_unload_windivert, find_winws_pids, flush_dns_cache, is_elevated,
     query_windivert_state,
@@ -287,6 +288,39 @@ impl ServiceDaemon {
                 Ok(n) => IpcResponse::Message(format!("Очищено папок кэша Discord: {n}")),
                 Err(e) => IpcResponse::Error { message: e },
             },
+            IpcRequest::StopConflicts {
+                include_ai_unlocker,
+            } => {
+                let (own_pid, was_running, settings_snap) = self
+                    .state
+                    .lock()
+                    .map(|st| {
+                        (
+                            st.runner.as_ref().and_then(ZapretRunner::pid),
+                            st.runner.is_some(),
+                            st.settings.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|_| (None, false, AppSettings::default()));
+
+                let mut report = stop_conflicting_software(own_pid, include_ai_unlocker);
+
+                // Refresh cached network state immediately so VPN warnings clear right away.
+                let fresh_net = current_network_context();
+                if let Ok(mut st) = self.state.lock() {
+                    st.cached_net_ctx = (Instant::now(), fresh_net);
+                    if was_running && settings_snap.antigravity.enabled {
+                        if let Some(mut old_ag) = st.antigravity.take() {
+                            old_ag.stop();
+                        }
+                        let new_ag = AntigravityRouter::start(&self.paths, &settings_snap);
+                        report.antigravity_restarted = new_ag.is_active();
+                        st.antigravity = Some(new_ag);
+                    }
+                }
+
+                IpcResponse::ConflictsStopped(report)
+            }
             IpcRequest::CheckUpdates => {
                 match check_latest_release(&self.paths, env!("CARGO_PKG_VERSION")) {
                     Ok(rep) => IpcResponse::ReleaseInfo(rep),
@@ -407,24 +441,34 @@ impl ServiceDaemon {
             warnings.push(format!("Активен системный VPN: {vpn}"));
         }
 
-        let (active_strategy, eac_paused, last_autofix, ag_active, ag_route, ag_port, runner_pid) =
-            if let Ok(st) = self.state.lock() {
-                (
-                    st.runner
-                        .as_ref()
-                        .map(|r| r.spec().strategy_id.clone()),
-                    st.eac_paused,
-                    st.last_autofix_summary.clone(),
-                    st.antigravity.as_ref().is_some_and(AntigravityRouter::is_active),
-                    st.antigravity.as_ref().and_then(AntigravityRouter::route_label),
-                    st.antigravity.as_ref().and_then(AntigravityRouter::proxy_port),
-                    st.runner.as_ref().and_then(ZapretRunner::pid),
-                )
-            } else {
-                (None, false, None, false, None, None, None)
-            };
+        let (
+            active_strategy,
+            eac_paused,
+            last_autofix,
+            ag_active,
+            ag_route,
+            ag_port,
+            runner_pid,
+            include_ai_unlocker,
+        ) = if let Ok(st) = self.state.lock() {
+            (
+                st.runner
+                    .as_ref()
+                    .map(|r| r.spec().strategy_id.clone()),
+                st.eac_paused,
+                st.last_autofix_summary.clone(),
+                st.antigravity.as_ref().is_some_and(AntigravityRouter::is_active),
+                st.antigravity.as_ref().and_then(AntigravityRouter::route_label),
+                st.antigravity.as_ref().and_then(AntigravityRouter::proxy_port),
+                st.runner.as_ref().and_then(ZapretRunner::pid),
+                st.settings.stop_ai_unlocker_with_conflicts,
+            )
+        } else {
+            (None, false, None, false, None, None, None, true)
+        };
 
         let winws_pid = runner_pid.or_else(|| pids.first().copied());
+        let conflicts_detected = detect_active_conflicts(winws_pid, include_ai_unlocker);
 
         ServiceStatus {
             running: winws_pid.is_some(),
@@ -441,6 +485,7 @@ impl ServiceDaemon {
             antigravity_active: ag_active,
             antigravity_route: ag_route,
             antigravity_proxy_port: ag_port,
+            conflicts_detected,
             warnings,
         }
     }

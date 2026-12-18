@@ -1,6 +1,7 @@
 mod antigravity_router;
 mod auto_tester;
 mod autofix;
+mod conflicts;
 mod daemon;
 mod dns_forwarder;
 mod pipe_server;
@@ -37,6 +38,7 @@ use tracing_subscriber::EnvFilter;
 use crate::antigravity_router::AntigravityRouter;
 use crate::auto_tester::run_strategy_auto_test;
 use crate::autofix::start_with_autofix;
+use crate::conflicts::{detect_active_conflicts, stop_conflicting_software};
 use crate::daemon::ServiceDaemon;
 use crate::pipe_server::{poke_pipe_for_shutdown, run_pipe_server};
 use crate::watchdog::run_supervised_loop;
@@ -138,6 +140,12 @@ enum Commands {
     },
     /// Add Obhod folder to Windows Defender exclusions (requires Administrator).
     AddDefenderExclusion,
+    /// Stop conflicting third-party VPNs, DPI tools, and optionally AI Unlocker (requires Administrator).
+    StopConflicts {
+        /// Keep external AI Unlocker running instead of closing it.
+        #[arg(long)]
+        keep_ai_unlocker: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -176,6 +184,7 @@ fn main() -> Result<()> {
         Commands::CheckUpdates => cmd_check_updates(&paths),
         Commands::UpdateConfigs { force } => cmd_update_configs(&paths, force),
         Commands::AddDefenderExclusion => cmd_add_defender_exclusion(&paths),
+        Commands::StopConflicts { keep_ai_unlocker } => cmd_stop_conflicts(!keep_ai_unlocker),
     }
 }
 
@@ -305,6 +314,10 @@ fn cmd_status(paths: &ObhodPaths, as_json: bool) -> Result<()> {
             None
         },
         antigravity_proxy_port: None,
+        conflicts_detected: detect_active_conflicts(
+            pids.first().copied(),
+            settings.stop_ai_unlocker_with_conflicts,
+        ),
         warnings,
     };
 
@@ -604,4 +617,19 @@ fn cmd_add_defender_exclusion(paths: &ObhodPaths) -> Result<()> {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("Не удалось добавить исключение Defender: {}", err.trim())
     }
+}
+
+fn cmd_stop_conflicts(include_ai_unlocker: bool) -> Result<()> {
+    if !is_elevated() {
+        bail!("Для остановки сторонних VPN-служб требуются права администратора.");
+    }
+    let rep = stop_conflicting_software(None, include_ai_unlocker);
+    println!("Остановлены службы  : {:?}", rep.stopped_services);
+    println!("Остановлены процессы: {:?}", rep.stopped_processes);
+    println!("Снято NRPT правил   : {}", rep.removed_external_nrpt);
+    println!("Сброшен WinHTTP     : {}", rep.reset_winhttp_proxy);
+    for w in rep.warnings {
+        warn!("{w}");
+    }
+    Ok(())
 }
