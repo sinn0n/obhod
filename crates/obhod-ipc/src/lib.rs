@@ -2,6 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Canonical local Windows Named Pipe endpoint shared by `obhod-service` and `obhod-ui`.
+pub const IPC_PIPE_NAME: &str = r"\\.\pipe\obhod-ipc";
+/// Windows Service Control Manager name.
+pub const WINDOWS_SERVICE_NAME: &str = "ObhodService";
+
 /// Top-level user configuration persisted to `settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]

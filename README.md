@@ -25,8 +25,8 @@
 | **Этап 1** | Cargo workspace, SHA-256 проверка `zapret2`, компилятор стратегий из JSON, безопасный `hosts`, чистая выгрузка `WinDivert` | Выполнено | `backup/stage-1-dpi-core` |
 | **Этап 2** | Автоподбор стратегии под провайдера, замер пинга, автофикс при включении, фоновый Watchdog + `Game-Safe Guard` | Выполнено | `backup/stage-2-autofix` |
 | **Этап 3** | Селективный Geo-роутер для Antigravity (Windows NRPT, локальный Smart-DNS форвардер, HTTP CONNECT прокси, совместимость с AI Unlocker) | Выполнено | `backup/stage-3-antigravity` |
-| **Этап 4** | Фоновая служба Windows (SCM), Named Pipe IPC, нативное окно на `eframe/egui` и системный трей | В работе | `backup/stage-4-gui-tray` |
-| **Этап 5** | Горячие обновления конфигов с GitHub + зеркало CDN, автообновление бинарников по SHA-256 и установщик `Inno Setup` | Запланировано | `backup/stage-5-release` |
+| **Этап 4** | Фоновая служба Windows (SCM), Named Pipe IPC, нативное окно на `eframe/egui` и системный трей | Выполнено | `backup/stage-4-gui-tray` |
+| **Этап 5** | Горячие обновления конфигов с GitHub + зеркало CDN, автообновление бинарников по SHA-256 и установщик `Inno Setup` | В работе | `backup/stage-5-release` |
 
 ---
 

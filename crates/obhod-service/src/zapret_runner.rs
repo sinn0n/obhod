@@ -32,6 +32,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Guarantees `winws2.exe` can never outlive `obhod-service.exe`.
 struct KillOnCloseJob(HANDLE);
 
+// SAFETY: A Win32 Job Object handle is an opaque kernel object handle that can be
+// safely owned and closed from any thread once guarded by a Mutex.
+unsafe impl Send for KillOnCloseJob {}
+
 impl KillOnCloseJob {
     fn create() -> Result<Self> {
         unsafe {

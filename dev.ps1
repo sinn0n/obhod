@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "smart-dns", "auto-test", "run", "stop", "rollback")]
+    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "smart-dns", "auto-test", "run", "daemon", "ui", "stop", "rollback")]
     [string]$Action = "verify",
 
     [Parameter(Position = 1)]
@@ -60,6 +60,25 @@ switch ($Action) {
         }
         if ($Strategy) { & $exe run --strategy $Strategy } else { & $exe run }
         exit $LASTEXITCODE
+    }
+    "daemon" {
+        Ensure-Built
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if (-not $isAdmin) {
+            Start-Process -FilePath $exe -ArgumentList "daemon --autostart" -WorkingDirectory $PSScriptRoot -Verb RunAs
+            exit 0
+        }
+        & $exe daemon --autostart
+        exit $LASTEXITCODE
+    }
+    "ui" {
+        $uiExe = Join-Path $PSScriptRoot "target\debug\obhod-ui.exe"
+        if (-not (Test-Path $uiExe)) {
+            cargo build -p obhod-ui -p obhod-service
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        Start-Process -FilePath $uiExe -WorkingDirectory $PSScriptRoot
+        exit 0
     }
     "stop" {
         Ensure-Built

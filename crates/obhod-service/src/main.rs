@@ -1,10 +1,13 @@
 mod antigravity_router;
 mod auto_tester;
 mod autofix;
+mod daemon;
 mod dns_forwarder;
+mod pipe_server;
 mod proxy_server;
 mod route_table;
 mod watchdog;
+mod win_service;
 mod windivert;
 mod zapret_runner;
 
@@ -33,7 +36,12 @@ use tracing_subscriber::EnvFilter;
 use crate::antigravity_router::AntigravityRouter;
 use crate::auto_tester::run_strategy_auto_test;
 use crate::autofix::start_with_autofix;
+use crate::daemon::ServiceDaemon;
+use crate::pipe_server::{poke_pipe_for_shutdown, run_pipe_server};
 use crate::watchdog::run_supervised_loop;
+use crate::win_service::{
+    install_windows_service, run_as_windows_service, uninstall_windows_service,
+};
 use crate::windivert::{
     check_tcp_timestamps, clean_unload_windivert, find_winws_pids, flush_dns_cache, is_elevated,
     query_windivert_state,
@@ -108,6 +116,18 @@ enum Commands {
     Stop,
     /// Full rollback: stop winws2, unload WinDivert, remove managed hosts block, flush DNS.
     Rollback,
+    /// Run Named Pipe IPC daemon interactively in console (for dev / UI testing).
+    Daemon {
+        /// Automatically start bypass on daemon startup.
+        #[arg(long)]
+        autostart: bool,
+    },
+    /// Internal entry point launched by Windows Service Control Manager (SCM).
+    ServiceRun,
+    /// Install ObhodService as an automatic LocalSystem Windows Service (requires Administrator).
+    InstallService,
+    /// Stop and remove ObhodService from Windows SCM (requires Administrator).
+    UninstallService,
 }
 
 fn main() -> Result<()> {
@@ -139,6 +159,10 @@ fn main() -> Result<()> {
         } => cmd_run(&paths, strategy.as_deref(), !no_hosts, !no_autofix),
         Commands::Stop => cmd_stop(),
         Commands::Rollback => cmd_rollback(),
+        Commands::Daemon { autostart } => cmd_daemon(paths, autostart),
+        Commands::ServiceRun => run_as_windows_service(paths),
+        Commands::InstallService => install_windows_service(&paths),
+        Commands::UninstallService => uninstall_windows_service(),
     }
 }
 
@@ -500,5 +524,26 @@ fn cmd_rollback() -> Result<()> {
     }
     flush_dns_cache();
     println!("Полный откат завершён.");
+    Ok(())
+}
+
+fn cmd_daemon(paths: ObhodPaths, autostart: bool) -> Result<()> {
+    let daemon = ServiceDaemon::new(paths);
+    let stop_flag = daemon.stop_flag();
+
+    ctrlc::set_handler(move || {
+        stop_flag.store(true, Ordering::SeqCst);
+        poke_pipe_for_shutdown();
+    })?;
+
+    if autostart {
+        let resp = daemon.handle_request(obhod_ipc::IpcRequest::Start { strategy_id: None });
+        info!("Autostart ответ: {:?}", resp);
+    }
+
+    let wd = daemon.spawn_watchdog();
+    run_pipe_server(daemon.clone());
+    daemon.shutdown();
+    let _ = wd.join();
     Ok(())
 }
