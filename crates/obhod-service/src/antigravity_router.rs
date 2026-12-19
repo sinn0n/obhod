@@ -12,11 +12,13 @@ use tracing::{info, warn};
 
 use crate::dns_forwarder::{is_local_dns_port_free, is_local_proxy_port_free, DnsForwarder};
 use crate::loopback_door::LoopbackDoor;
+use crate::ls_log_watch::LogScanner;
 use crate::proxy_server::LocalConnectProxy;
 use crate::route_table::RouteTable;
 use crate::windivert::flush_dns_cache;
 
 const WARM_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const LOG_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// High-level controller for Plane B (Antigravity Selective Geo-Router):
 /// NRPT + Loopback Door (`127.65.71.1-3:443`) + Loopback Smart-DNS Forwarder (`127.0.0.53:53`)
@@ -131,18 +133,27 @@ impl AntigravityRouter {
             }
         }
 
-        // Warm-probe Smart-DNS pool asynchronously in parallel (< 0.5s) and refresh every 10 min
+        // Warm-probe Smart-DNS pool asynchronously, refresh every 10 min, and watch
+        // Antigravity's `language_server.log` every 2s for instant `region-400` auto-failover!
         let routes_bg = routes.clone();
         let stop_bg = Arc::clone(&warm_stop);
         let warm_thread = thread::spawn(move || {
+            let mut log_scanner = LogScanner::new();
+            // Record EOF of pre-existing logs right at boot so old historical errors are ignored
+            log_scanner.poll_and_apply(&routes_bg);
             routes_bg.refresh_all_hosts();
-            let mut last = Instant::now();
+            let mut last_refresh = Instant::now();
+            let mut last_log_poll = Instant::now();
             while !stop_bg.load(Ordering::SeqCst) {
-                if last.elapsed() >= WARM_REFRESH_INTERVAL {
-                    routes_bg.refresh_all_hosts();
-                    last = Instant::now();
+                if last_log_poll.elapsed() >= LOG_WATCH_INTERVAL {
+                    log_scanner.poll_and_apply(&routes_bg);
+                    last_log_poll = Instant::now();
                 }
-                thread::sleep(Duration::from_secs(1));
+                if last_refresh.elapsed() >= WARM_REFRESH_INTERVAL {
+                    routes_bg.refresh_all_hosts();
+                    last_refresh = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(400));
             }
         });
 

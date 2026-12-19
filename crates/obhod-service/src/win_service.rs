@@ -10,15 +10,18 @@ use anyhow::{bail, Result};
 use obhod_core::paths::ObhodPaths;
 use obhod_ipc::WINDOWS_SERVICE_NAME;
 use tracing::{error, info};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_DOES_NOT_EXIST};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_MARKED_FOR_DELETE,
+};
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_START_PENDING,
-    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
+    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 
 use crate::daemon::ServiceDaemon;
@@ -36,21 +39,25 @@ fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// Installs `ObhodService` as an automatic `LocalSystem` Windows Service.
+pub fn format_service_bin_cmd(exe: &std::path::Path, paths: &ObhodPaths) -> String {
+    format!(
+        "\"{}\" --bundle-dir \"{}\" --data-dir \"{}\" service-run",
+        exe.display(),
+        paths.bundle_dir.display(),
+        paths.data_dir.display()
+    )
+}
+
+/// Installs or upgrades `ObhodService` in-place as an automatic `LocalSystem` Windows Service.
+///
+/// Uses `ChangeServiceConfigW` when the service already exists instead of `DeleteService` +
+/// `CreateServiceW` so in-place installer upgrades NEVER fail with `ERROR_SERVICE_MARKED_FOR_DELETE (1072)`.
 pub fn install_windows_service(paths: &ObhodPaths) -> Result<()> {
     if !is_elevated() {
         bail!("Для установки службы Windows требуются права администратора.");
     }
     let exe = std::env::current_exe()?;
-    let bin_cmd = format!(
-        "\"{}\" --bundle-dir \"{}\" --data-dir \"{}\" service-run",
-        exe.display(),
-        paths.bundle_dir.display(),
-        paths.data_dir.display()
-    );
-
-    // Reinstall cleanly if it already exists
-    let _ = uninstall_windows_service();
+    let bin_cmd = format_service_bin_cmd(&exe, paths);
 
     unsafe {
         let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS);
@@ -62,35 +69,98 @@ pub fn install_windows_service(paths: &ObhodPaths) -> Result<()> {
         let display = to_wide("Obhod Network Engine (DPI + Antigravity)");
         let bin_wide = to_wide(&bin_cmd);
 
-        let svc = CreateServiceW(
-            scm,
-            name.as_ptr(),
-            display.as_ptr(),
-            SERVICE_ALL,
-            SERVICE_WIN32_OWN_PROCESS,
-            SERVICE_AUTO_START,
-            SERVICE_ERROR_NORMAL,
-            bin_wide.as_ptr(),
-            ptr::null(),
-            ptr::null_mut(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-        );
+        let mut svc = OpenServiceW(scm, name.as_ptr(), SERVICE_ALL);
+        if !svc.is_null() {
+            // Stop existing service cleanly before updating binary config in-place
+            let mut st: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState != SERVICE_STOPPED {
+                let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+                for _ in 0..80 {
+                    if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+
+            let changed = ChangeServiceConfigW(
+                svc,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                bin_wide.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                display.as_ptr(),
+            );
+            if changed == 0 {
+                let err = GetLastError();
+                CloseServiceHandle(svc);
+                svc = ptr::null_mut();
+                if err != ERROR_SERVICE_MARKED_FOR_DELETE {
+                    CloseServiceHandle(scm);
+                    bail!("ChangeServiceConfigW failed (Win32 {err})");
+                }
+            }
+        }
+
+        // If service did not exist (or was marked for deletion externally), create it with 1072 retry
         if svc.is_null() {
-            let err = GetLastError();
-            CloseServiceHandle(scm);
-            bail!("CreateServiceW failed (Win32 {err})");
+            for attempt in 0..35 {
+                svc = CreateServiceW(
+                    scm,
+                    name.as_ptr(),
+                    display.as_ptr(),
+                    SERVICE_ALL,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_wide.as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                );
+                if !svc.is_null() {
+                    break;
+                }
+                let err = GetLastError();
+                if err == ERROR_SERVICE_MARKED_FOR_DELETE && attempt < 34 {
+                    thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                CloseServiceHandle(scm);
+                bail!("CreateServiceW failed (Win32 {err})");
+            }
         }
 
         let started = StartServiceW(svc, 0, ptr::null());
+        let start_err = if started == 0 { GetLastError() } else { 0 };
+
+        let mut running = started != 0 || start_err == ERROR_SERVICE_ALREADY_RUNNING;
+        let mut st: SERVICE_STATUS = std::mem::zeroed();
+        for _ in 0..50 {
+            if QueryServiceStatus(svc, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING {
+                running = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
 
-        if started == 0 {
-            info!("Служба {WINDOWS_SERVICE_NAME} установлена (запустите вручную или после перезагрузки).");
-        } else {
+        if running {
             info!("Служба {WINDOWS_SERVICE_NAME} установлена и запущена.");
+        } else {
+            bail!(
+                "Служба {WINDOWS_SERVICE_NAME} создана, но не перешла в состояние RUNNING (Win32 {start_err})"
+            );
         }
     }
     Ok(())
@@ -242,4 +312,24 @@ unsafe fn report_status(handle: SERVICE_STATUS_HANDLE, state: u32, exit_code: u3
         dwWaitHint: 3000,
     };
     SetServiceStatus(handle, &status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn formats_service_command_with_quoted_program_files_paths() {
+        let exe = PathBuf::from(r"C:\Program Files\Obhod\obhod-service.exe");
+        let paths = ObhodPaths {
+            bundle_dir: PathBuf::from(r"C:\Program Files\Obhod\bundle"),
+            data_dir: PathBuf::from(r"C:\ProgramData\Obhod"),
+        };
+        let cmd = format_service_bin_cmd(&exe, &paths);
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\Obhod\obhod-service.exe" --bundle-dir "C:\Program Files\Obhod\bundle" --data-dir "C:\ProgramData\Obhod" service-run"#
+        );
+    }
 }

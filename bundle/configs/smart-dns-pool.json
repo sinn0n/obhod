@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "gate_hosts": [
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
@@ -17,27 +17,28 @@
         "45.15.184.29",
         "46.29.165.153"
       ],
+      "ecs_subnets": [
+        "8.8.8.0"
+      ],
+      "fallback_exit_ips": [
+        "31.58.216.201",
+        "147.45.157.50"
+      ],
       "endpoints_feed_url": "https://github.com/confeden/DNS-AI/raw/refs/heads/main/endpoints.json",
       "enabled": true,
-      "note": "Primary free HTTP/2 DoH Smart-DNS for Google AI / Antigravity"
+      "note": "Primary HTTP/2 DoH Smart-DNS with Amsterdam NL + multi-exit failover"
     },
     {
-      "name": "comss-east",
-      "ipv4": "83.220.169.155",
-      "enabled": false,
-      "note": "Disabled: passthrough for cloudcode-pa (kept only for manual override)"
+      "name": "malw.link",
+      "doh_url": "https://dns.malw.link/dns-query",
+      "enabled": true,
+      "note": "Community AI Smart-DNS DoH backup"
     },
     {
-      "name": "comss-west",
-      "ipv4": "212.109.195.93",
-      "enabled": false,
-      "note": "Disabled: passthrough for cloudcode-pa (kept only for manual override)"
-    },
-    {
-      "name": "xbox-dns-ru",
-      "ipv4": "176.99.11.77",
-      "enabled": false,
-      "note": "Disabled: passthrough for cloudcode-pa (kept only for manual override)"
+      "name": "eu.geohide.ru",
+      "doh_url": "https://eu.geohide.ru/dns-query",
+      "enabled": true,
+      "note": "European GeoHide Smart-DNS DoH backup pool"
     }
   ]
 }

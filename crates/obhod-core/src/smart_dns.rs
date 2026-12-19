@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -19,17 +20,17 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_PROTOCOL_FLAG_HTTP2,
 };
 
-use crate::dns_wire::{build_a_query, clamp_answer_ttls, extract_a_records};
+use crate::dns_wire::{build_a_query, build_a_query_with_ecs, extract_a_records};
 use crate::doh_h2::{base64url_no_pad, query_doh_h2_ip};
 use crate::net_pin::{bind_udp_v4_pinned, connect_tcp_pinned, current_isp_pin_if_index};
 use crate::paths::ObhodPaths;
 
-const DNS_QUERY_TIMEOUT: Duration = Duration::from_millis(2000);
-const DOH_H2_PINNED_TIMEOUT: Duration = Duration::from_millis(1600);
-const DOH_H2_TIMEOUT: Duration = Duration::from_millis(2600);
-const DOH_TIMEOUT_MS: i32 = 3500;
-const TLS_PINNED_TIMEOUT: Duration = Duration::from_millis(1600);
-const TLS_VERIFY_TIMEOUT: Duration = Duration::from_millis(2800);
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_millis(1600);
+const DOH_H2_PINNED_TIMEOUT: Duration = Duration::from_millis(1500);
+const DOH_H2_TIMEOUT: Duration = Duration::from_millis(2000);
+const DOH_TIMEOUT_MS: i32 = 3000;
+const GATE_PINNED_TIMEOUT: Duration = Duration::from_millis(1800);
+const GATE_VERIFY_TIMEOUT: Duration = Duration::from_millis(2200);
 pub const PASSTHROUGH_TTL_CAP: u32 = 15;
 
 const DEFAULT_REFERENCE_RESOLVERS: [Ipv4Addr; 2] =
@@ -62,6 +63,14 @@ pub struct SmartDnsProvider {
     /// pinned `IP_UNICAST_IF` sockets even when system DNS is broken or behind a VPN.
     #[serde(default)]
     pub doh_ips: Vec<String>,
+    /// Optional `/24` IPv4 prefixes sent via RFC 7871 EDNS Client Subnet to discover
+    /// alternate/non-RU Smart-DNS proxy exits over the same pooled HTTP/2 connection.
+    #[serde(default)]
+    pub ecs_subnets: Vec<String>,
+    /// Known verified exit proxy IPs for this provider (each still undergoes live X.509
+    /// Google certificate validation + HTTP `loadCodeAssist` health probe before use).
+    #[serde(default)]
+    pub fallback_exit_ips: Vec<String>,
     #[serde(default)]
     pub endpoints_feed_url: Option<String>,
     #[serde(default = "default_true")]
@@ -77,7 +86,11 @@ fn default_true() -> bool {
 #[derive(Debug, Clone)]
 enum CandidateEndpoint {
     Udp(Ipv4Addr),
-    Doh { url: String, ips: Vec<IpAddr> },
+    Doh {
+        url: String,
+        ips: Vec<IpAddr>,
+        ecs_subnets: Vec<[u8; 3]>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +100,7 @@ pub struct VerifiedSmartDnsCandidate {
     pub ttl: u32,
     pub tls_rtt_ms: u32,
     pub use_isp_pin: bool,
-    pub raw_reply: Vec<u8>,
+    pub priority_tier: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +191,6 @@ fn resolve_genuine_ipv4_with_resolvers(
         .map(|server| {
             let query = q.clone();
             std::thread::spawn(move || {
-                // Try pinned first when VPN is up; fall back to unpinned if pinned interface cannot reach server.
                 let raw = query_udp_dns_pinned(server, &query, timeout, pin)
                     .or_else(|_| {
                         if pin != 0 {
@@ -206,8 +218,21 @@ fn resolve_genuine_ipv4_with_resolvers(
     out
 }
 
-/// Sends an RFC 8484 DNS-over-HTTPS query over our pinned HTTP/2 (`rustls` + `h2`) client
-/// against direct IPs, falling back to Windows WinHTTP only when unpinned.
+fn sticky_offset() -> usize {
+    static OFF: OnceLock<usize> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let pid = std::process::id() as usize;
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as usize)
+            .unwrap_or(0);
+        pid.wrapping_add(secs)
+    })
+}
+
+/// Sends an RFC 8484 DNS-over-HTTPS query over our pooled HTTP/2 (`rustls` + `h2`) client
+/// walking direct IPs sequentially so one warm HTTP/2 connection serves repeated queries
+/// without triggering per-IP TCP SYN rate-limiting.
 pub fn query_doh_pinned(
     doh_url: &str,
     explicit_ips: &[IpAddr],
@@ -218,7 +243,6 @@ pub fn query_doh_pinned(
 
     let mut target_ips: Vec<IpAddr> = explicit_ips.to_vec();
     if target_ips.is_empty() {
-        // Resolve the DoH server's own public IPv4 via reference DNS (pinned to ISP if VPN is on).
         for ip in resolve_genuine_ipv4(&host, DNS_QUERY_TIMEOUT) {
             target_ips.push(IpAddr::V4(ip));
         }
@@ -233,37 +257,31 @@ pub fn query_doh_pinned(
                 }
             }
         }
+        target_ips.truncate(2);
     }
 
-    // Race all explicit DoH IPs in parallel so one retired/slow node never blocks a healthy sibling.
-    // When a VPN is active (`pin_if_index != 0`), try ISP-pinned first with a short budget,
-    // and fall back to default route (`0`) if the VPN blocks direct ISP TCP via WFP/kill-switch.
-    let mut attempts = vec![(pin_if_index, if pin_if_index != 0 { DOH_H2_PINNED_TIMEOUT } else { DOH_H2_TIMEOUT })];
+    let mut attempts = vec![(
+        pin_if_index,
+        if pin_if_index != 0 {
+            DOH_H2_PINNED_TIMEOUT
+        } else {
+            DOH_H2_TIMEOUT
+        },
+    )];
     if pin_if_index != 0 {
         attempts.push((0, DOH_H2_TIMEOUT));
     }
 
     let mut last_err = String::from("нет адресов DoH-сервера");
-    for (try_pin, budget) in attempts {
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
-        let mut spawned = 0usize;
-        for &ip in &target_ips {
-            let tx_c = tx.clone();
-            let h = host.clone();
-            let bp = base_path.clone();
-            let q = query.to_vec();
-            spawned += 1;
-            std::thread::spawn(move || {
-                let res = query_doh_h2_ip(&h, port, &bp, ip, &q, budget, try_pin);
-                let _ = tx_c.send(res);
-            });
-        }
-        drop(tx);
-        for _ in 0..spawned {
-            match rx.recv_timeout(budget + Duration::from_millis(300)) {
-                Ok(Ok(body)) => return Ok(body),
-                Ok(Err(e)) => last_err = e,
-                Err(_) => break,
+    if !target_ips.is_empty() {
+        let start = sticky_offset() % target_ips.len();
+        for (try_pin, per_ip_budget) in attempts {
+            for step in 0..target_ips.len() {
+                let ip = target_ips[(start + step) % target_ips.len()];
+                match query_doh_h2_ip(&host, port, &base_path, ip, query, per_ip_budget, try_pin) {
+                    Ok(body) => return Ok(body),
+                    Err(e) => last_err = e,
+                }
             }
         }
     }
@@ -284,7 +302,7 @@ pub fn query_doh_winhttp(doh_url: &str, query: &[u8]) -> Result<Vec<u8>, String>
         format!("{base_path}?dns={b64}")
     };
 
-    let ua = to_wide("Obhod-DoH/1.1");
+    let ua = to_wide("Obhod-DoH/1.3");
     let host_w = to_wide(&host);
     let method_w = to_wide("GET");
     let path_w = to_wide(&full_path);
@@ -415,47 +433,143 @@ fn verify_tls_cert_cfg() -> Arc<ClientConfig> {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
         #[allow(deprecated)]
-        let cfg = ClientConfig::builder_with_provider(Arc::new(
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("rustls ring protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(cfg)
     })
     .clone()
 }
 
-/// Performs a full TLS handshake against `addr` verifying that the peer presents a valid
-/// trusted certificate matching `sni_host` (prevents retired/hijacked Smart-DNS IPs).
-fn probe_verified_tls_pinned(
+/// Performs a full TLS handshake against `addr` verifying a trusted X.509 certificate for `sni_host`
+/// AND sends a real HTTP/1.1 gate probe (`POST /v1internal:loadCodeAssist` or `HEAD /`) to verify
+/// that Google's `Server: ESF` frontend responds cleanly without an unauthenticated region refusal.
+pub fn probe_verified_gate_endpoint(
     addr: SocketAddr,
     sni_host: &str,
     timeout: Duration,
     pin_if_index: u32,
 ) -> Result<u32, String> {
     let start = Instant::now();
+    let deadline = start + timeout;
     let tcp = connect_tcp_pinned(addr, timeout, pin_if_index)
         .map_err(|e| format!("TCP {addr}: {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let rem_io = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(250));
+    let _ = tcp.set_read_timeout(Some(rem_io));
+    let _ = tcp.set_write_timeout(Some(rem_io));
 
     let sni = ServerName::try_from(sni_host.to_string()).map_err(|e| e.to_string())?;
     let conn = ClientConnection::new(verify_tls_cert_cfg(), sni).map_err(|e| e.to_string())?;
     let mut tls = StreamOwned::new(conn, tcp);
-    while tls.conn.is_handshaking() {
-        tls.conn
-            .complete_io(&mut tls.sock)
-            .map_err(|e| format!("TLS cert verify {sni_host}@{addr}: {e}"))?;
+
+    let is_aux = sni_host.eq_ignore_ascii_case("aicode.googleapis.com");
+    let req = if is_aux {
+        format!("HEAD / HTTP/1.1\r\nHost: {sni_host}\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {sni_host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{{}}"
+        )
+    };
+
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("TLS/HTTP write {sni_host}@{addr}: {e}"))?;
+    tls.flush()
+        .map_err(|e| format!("TLS/HTTP flush {sni_host}@{addr}: {e}"))?;
+
+    let mut raw = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if Instant::now() >= deadline {
+            if !raw.is_empty() {
+                break;
+            }
+            return Err(format!("таймаут проверки шлюза {sni_host}@{addr}"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(150));
+        let _ = tls.sock.set_read_timeout(Some(left));
+        match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if is_aux && raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if raw.len() >= 4096 {
+                    break;
+                }
+                if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                    if let Some(cl) = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                    {
+                        if raw.len() >= end + 4 + cl.min(2048) {
+                            break;
+                        }
+                    } else if raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+            Err(_) if !raw.is_empty() => break,
+            Err(e) => return Err(format!("TLS/HTTP read {sni_host}@{addr}: {e}")),
+        }
     }
+
+    classify_gate_http_probe(&raw, is_aux)?;
     Ok(start.elapsed().as_millis() as u32)
 }
 
-/// Races all enabled Smart-DNS providers (pinned HTTP/2 DoH + UDP:53 + optional `custom_dns`)
-/// against reference DNS, filters for genuinely substituted public IPv4s, verifies live TLS
-/// ClientHello SNI liveness over the physical ISP link, and returns candidates fastest-first.
+pub fn classify_gate_http_probe(raw: &[u8], is_aux: bool) -> Result<(), String> {
+    let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let status: u16 = text
+        .lines()
+        .next()
+        .and_then(|line| {
+            let mut parts = line.split_whitespace();
+            let proto = parts.next()?;
+            if !proto.starts_with("http/") {
+                return None;
+            }
+            parts.next()?.parse::<u16>().ok()
+        })
+        .ok_or_else(|| "ответ шлюза не является корректным HTTP".to_string())?;
+
+    if text.contains("user location is not supported") {
+        return Err("Google отклонил регион выходного узла (HTTP 400 location not supported)".to_string());
+    }
+
+    if is_aux {
+        if status < 500 {
+            Ok(())
+        } else {
+            Err(format!("вспомогательный шлюз вернул HTTP {status}"))
+        }
+    } else {
+        match status {
+            200..=299 | 401 | 403 | 404 => Ok(()),
+            _ => Err(format!("шлюз вернул неожиданный статус HTTP {status}")),
+        }
+    }
+}
+
+fn parse_ecs_prefix(s: &str) -> Option<[u8; 3]> {
+    let ip: Ipv4Addr = s.trim().parse().ok()?;
+    let o = ip.octets();
+    Some([o[0], o[1], o[2]])
+}
+
+/// Discovers ALL distinct substituted public IPv4 exits across all enabled Smart-DNS providers
+/// (including pooled HTTP/2 DoH, RFC 7871 ECS multi-exit discovery, and verified fallback exits),
+/// validates every single IP in parallel via full X.509 cert + HTTP `loadCodeAssist` check,
+/// and returns all healthy candidates sorted by `(priority_tier, tls_rtt_ms)`.
 pub fn probe_smart_dns_for_host(
     pool: &SmartDnsPool,
     host: &str,
@@ -463,21 +577,25 @@ pub fn probe_smart_dns_for_host(
 ) -> Vec<VerifiedSmartDnsCandidate> {
     let pin = current_isp_pin_if_index();
     let reference_ips = query_reference_ips(pool, host);
-    let mut candidates: Vec<(String, CandidateEndpoint)> = Vec::new();
+    let mut endpoints: Vec<(String, CandidateEndpoint, bool)> = Vec::new();
+    // Map of `substituted_ip -> (provider_name, ttl, priority_tier)`
+    let mut raw_candidates: HashMap<Ipv4Addr, (String, u32, u8)> = HashMap::new();
 
     if let Some(custom) = custom_dns {
         let trimmed = custom.trim();
         if trimmed.starts_with("https://") {
-            candidates.push((
+            endpoints.push((
                 "свой DoH".to_string(),
                 CandidateEndpoint::Doh {
                     url: trimmed.to_string(),
                     ips: Vec::new(),
+                    ecs_subnets: Vec::new(),
                 },
+                true,
             ));
         } else if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
             if is_public_ipv4(ip) {
-                candidates.push(("свой DNS".to_string(), CandidateEndpoint::Udp(ip)));
+                endpoints.push(("свой DNS".to_string(), CandidateEndpoint::Udp(ip), true));
             }
         }
     }
@@ -486,6 +604,17 @@ pub fn probe_smart_dns_for_host(
         if !p.enabled {
             continue;
         }
+        // Register provider's known verified fallback exits at tier 0 (each MUST pass live TLS+HTTP cert verification below!)
+        for raw_exit in &p.fallback_exit_ips {
+            if let Ok(ip) = raw_exit.trim().parse::<Ipv4Addr>() {
+                if classify_candidate_ip(ip, &reference_ips) == SubstitutionVerdict::Substituted {
+                    raw_candidates
+                        .entry(ip)
+                        .or_insert_with(|| (p.name.clone(), 90, 0));
+                }
+            }
+        }
+
         if let Some(ref url) = p.doh_url {
             if url.starts_with("https://") {
                 let ips: Vec<IpAddr> = p
@@ -493,79 +622,146 @@ pub fn probe_smart_dns_for_host(
                     .iter()
                     .filter_map(|s| s.trim().parse::<IpAddr>().ok())
                     .collect();
-                candidates.push((
+                let ecs_subnets: Vec<[u8; 3]> = p
+                    .ecs_subnets
+                    .iter()
+                    .filter_map(|s| parse_ecs_prefix(s))
+                    .collect();
+                // If provider has ECS/fallback exits (like dns-ai.ru), treat its plain Russian-IP default
+                // answer as tier 1 so non-RU/Amsterdam exits in tier 0 are preferred first while keeping tier 1 for failover!
+                let plain_is_tier0 = ecs_subnets.is_empty() && p.fallback_exit_ips.is_empty();
+                endpoints.push((
                     p.name.clone(),
                     CandidateEndpoint::Doh {
                         url: url.clone(),
                         ips,
+                        ecs_subnets,
                     },
+                    plain_is_tier0,
                 ));
                 continue;
             }
         }
         if let Some(ref ip_str) = p.ipv4 {
             if let Ok(ip) = ip_str.trim().parse::<Ipv4Addr>() {
-                candidates.push((p.name.clone(), CandidateEndpoint::Udp(ip)));
+                endpoints.push((p.name.clone(), CandidateEndpoint::Udp(ip), true));
             }
         }
     }
 
+    // Query all DNS/DoH providers in parallel to gather all substituted IPv4 records
     let host_owned = host.to_string();
-    let handles: Vec<_> = candidates
+    let dns_handles: Vec<_> = endpoints
         .into_iter()
-        .map(|(name, endpoint)| {
+        .map(|(name, endpoint, plain_is_tier0)| {
             let h = host_owned.clone();
             let refs = reference_ips.clone();
             std::thread::spawn(move || {
-                let query = build_a_query(0x4F42, &h);
-                let mut raw = match endpoint {
+                let mut found: Vec<(String, Ipv4Addr, u32, u8)> = Vec::new();
+                match endpoint {
                     CandidateEndpoint::Udp(ip) => {
-                        query_udp_dns_pinned(ip, &query, DNS_QUERY_TIMEOUT, pin).ok()?
+                        let q = build_a_query(0x4F42, &h);
+                        if let Ok(raw) = query_udp_dns_pinned(ip, &q, DNS_QUERY_TIMEOUT, pin) {
+                            for (ans_ip, ttl) in extract_a_records(&raw) {
+                                if classify_candidate_ip(ans_ip, &refs)
+                                    == SubstitutionVerdict::Substituted
+                                {
+                                    found.push((name.clone(), ans_ip, ttl, 0));
+                                }
+                            }
+                        }
                     }
-                    CandidateEndpoint::Doh { ref url, ref ips } => {
-                        query_doh_pinned(url, ips, &query, pin).ok()?
-                    }
-                };
-                let recs = extract_a_records(&raw);
-                for (ip, ttl) in recs {
-                    if classify_candidate_ip(ip, &refs) != SubstitutionVerdict::Substituted {
-                        continue;
-                    }
-                    let addr = SocketAddr::V4(SocketAddrV4::new(ip, 443));
-                    let tls_res = if pin != 0 {
-                        probe_verified_tls_pinned(addr, &h, TLS_PINNED_TIMEOUT, pin)
-                            .map(|ms| (ms, true))
-                            .or_else(|_| {
-                                probe_verified_tls_pinned(addr, &h, TLS_VERIFY_TIMEOUT, 0)
-                                    .map(|ms| (ms, false))
-                            })
-                    } else {
-                        probe_verified_tls_pinned(addr, &h, TLS_VERIFY_TIMEOUT, 0)
-                            .map(|ms| (ms, false))
-                    };
-                    if let Ok((tls_rtt_ms, use_isp_pin)) = tls_res {
-                        return Some(VerifiedSmartDnsCandidate {
-                            provider_name: name,
-                            substituted_ip: ip,
-                            ttl: ttl.clamp(15, 120),
-                            tls_rtt_ms,
-                            use_isp_pin,
-                            raw_reply: raw,
-                        });
+                    CandidateEndpoint::Doh {
+                        ref url,
+                        ref ips,
+                        ref ecs_subnets,
+                    } => {
+                        // 1. Standard query
+                        let q = build_a_query(0x4F42, &h);
+                        let plain_tier = if plain_is_tier0 { 0 } else { 1 };
+                        if let Ok(raw) = query_doh_pinned(url, ips, &q, pin) {
+                            for (ans_ip, ttl) in extract_a_records(&raw).into_iter().take(2) {
+                                if classify_candidate_ip(ans_ip, &refs)
+                                    == SubstitutionVerdict::Substituted
+                                {
+                                    found.push((name.clone(), ans_ip, ttl, plain_tier));
+                                }
+                            }
+                        }
+                        // 2. Optional ECS queries (reusing the exact same warm pooled HTTP/2 socket!)
+                        for ecs in ecs_subnets {
+                            let q_ecs = build_a_query_with_ecs(0x4F43, &h, *ecs);
+                            if let Ok(raw) = query_doh_pinned(url, ips, &q_ecs, pin) {
+                                for (ans_ip, ttl) in extract_a_records(&raw).into_iter().take(2) {
+                                    if classify_candidate_ip(ans_ip, &refs)
+                                        == SubstitutionVerdict::Substituted
+                                    {
+                                        found.push((name.clone(), ans_ip, ttl, 0));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                clamp_answer_ttls(&mut raw, PASSTHROUGH_TTL_CAP);
-                None
+                found
             })
         })
         .collect();
 
-    let mut verified: Vec<VerifiedSmartDnsCandidate> = handles
+    for handle in dns_handles {
+        if let Ok(items) = handle.join() {
+            for (prov_name, ip, ttl, tier) in items {
+                raw_candidates
+                    .entry(ip)
+                    .and_modify(|existing| {
+                        if tier < existing.2 {
+                            *existing = (prov_name.clone(), ttl, tier);
+                        }
+                    })
+                    .or_insert((prov_name, ttl, tier));
+            }
+        }
+    }
+
+    // Verify ALL distinct candidate exit IPs in parallel via full TLS X.509 cert + HTTP probe!
+    let probe_handles: Vec<_> = raw_candidates
+        .into_iter()
+        .map(|(ip, (provider_name, ttl, priority_tier))| {
+            let h = host_owned.clone();
+            std::thread::spawn(move || {
+                let addr = SocketAddr::V4(SocketAddrV4::new(ip, 443));
+                let res = if pin != 0 {
+                    probe_verified_gate_endpoint(addr, &h, GATE_PINNED_TIMEOUT, pin)
+                        .map(|ms| (ms, true))
+                        .or_else(|_| {
+                            probe_verified_gate_endpoint(addr, &h, GATE_VERIFY_TIMEOUT, 0)
+                                .map(|ms| (ms, false))
+                        })
+                } else {
+                    probe_verified_gate_endpoint(addr, &h, GATE_VERIFY_TIMEOUT, 0)
+                        .map(|ms| (ms, false))
+                };
+
+                res.ok().map(|(tls_rtt_ms, use_isp_pin)| VerifiedSmartDnsCandidate {
+                    provider_name,
+                    substituted_ip: ip,
+                    ttl: ttl.clamp(15, 120),
+                    tls_rtt_ms,
+                    use_isp_pin,
+                    priority_tier,
+                })
+            })
+        })
+        .collect();
+
+    let mut verified: Vec<VerifiedSmartDnsCandidate> = probe_handles
         .into_iter()
         .filter_map(|h| h.join().ok().flatten())
         .collect();
 
-    verified.sort_by_key(|c| c.tls_rtt_ms);
+    // Prefer exits that work directly over the physical ISP (`use_isp_pin == true`) ahead of
+    // unpinned exits, then tier 0 ahead of tier 1, then lowest TLS+HTTP RTT!
+    verified.sort_by_key(|c| (!c.use_isp_pin, c.priority_tier, c.tls_rtt_ms));
     verified
 }
 
@@ -606,18 +802,30 @@ mod tests {
             SubstitutionVerdict::Passthrough
         );
         assert_eq!(
-            classify_candidate_ip(Ipv4Addr::new(45, 155, 204, 190), &refs),
+            classify_candidate_ip(Ipv4Addr::new(31, 58, 216, 201), &refs),
             SubstitutionVerdict::Substituted
         );
         assert_eq!(
             classify_candidate_ip(Ipv4Addr::new(127, 0, 0, 1), &refs),
             SubstitutionVerdict::InvalidIp
         );
-        // RFC 2544 TUN Fake-IP (e.g., Redflag VPN / Clash / Sing-box) must be rejected
         assert_eq!(
             classify_candidate_ip(Ipv4Addr::new(198, 18, 147, 120), &refs),
             SubstitutionVerdict::InvalidIp
         );
+    }
+
+    #[test]
+    fn classifies_gate_http_probe_responses_accurately() {
+        let ok_401 = b"HTTP/1.1 401 Unauthorized\r\nServer: ESF\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(classify_gate_http_probe(ok_401, false).is_ok());
+
+        let region_400 = b"HTTP/1.1 400 Bad Request\r\nServer: ESF\r\n\r\nUser location is not supported for the API use.";
+        assert!(classify_gate_http_probe(region_400, false).is_err());
+
+        let err_503 = b"HTTP/1.1 503 Service Unavailable\r\n\r\n";
+        assert!(classify_gate_http_probe(err_503, false).is_err());
+        assert!(classify_gate_http_probe(b"HTTP/1.1 404 Not Found\r\n\r\n", true).is_ok());
     }
 
     #[test]

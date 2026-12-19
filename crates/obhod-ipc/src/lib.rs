@@ -58,12 +58,18 @@ impl Default for AppSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ServiceProfiles {
     pub discord: bool,
     pub apex: bool,
     pub youtube: bool,
+    #[serde(default = "default_true")]
+    pub telegram: bool,
     pub youtube_ws_mode: YoutubeWsMode,
     pub custom: bool,
 }
@@ -74,6 +80,7 @@ impl Default for ServiceProfiles {
             discord: true,
             apex: true,
             youtube: true,
+            telegram: true,
             youtube_ws_mode: YoutubeWsMode::WsDisorder,
             custom: true,
         }

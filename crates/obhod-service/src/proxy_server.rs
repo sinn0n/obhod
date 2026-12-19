@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -151,8 +151,8 @@ fn handle_client(mut client: TcpStream, routes: &RouteTable) -> io::Result<()> {
         None => (target.trim_matches(['[', ']']), 443),
     };
 
-    let upstream = match dial_target(host, port, routes) {
-        Ok(s) => s,
+    let dialed = match dial_target(host, port, routes) {
+        Ok(d) => d,
         Err(e) => {
             warn!(host, port, "CONNECT не удался: {e}");
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
@@ -160,6 +160,7 @@ fn handle_client(mut client: TcpStream, routes: &RouteTable) -> io::Result<()> {
             return Ok(());
         }
     };
+    let upstream = dialed.stream;
 
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
     client.flush()?;
@@ -169,7 +170,25 @@ fn handle_client(mut client: TcpStream, routes: &RouteTable) -> io::Result<()> {
     let _ = upstream.set_read_timeout(None);
     let _ = upstream.set_write_timeout(None);
 
+    let tunnel_id = if dialed.is_gate {
+        match (client.try_clone(), upstream.try_clone()) {
+            (Ok(c_ctrl), Ok(u_ctrl)) => Some(routes.register_gate_tunnel(
+                host,
+                dialed.route_ip,
+                c_ctrl,
+                u_ctrl,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     pump_bidirectional(client, upstream);
+
+    if let Some(tid) = tunnel_id {
+        routes.unregister_gate_tunnel(tid);
+    }
     Ok(())
 }
 
@@ -191,7 +210,13 @@ fn read_http_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<TcpStream, String> {
+struct DialedTarget {
+    stream: TcpStream,
+    is_gate: bool,
+    route_ip: Option<Ipv4Addr>,
+}
+
+fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<DialedTarget, String> {
     // Reject loopback targets to prevent infinite proxy self-loops (e.g. 127.65.71.x or 127.0.0.1:53129).
     if let Ok(ip) = host.parse::<IpAddr>() {
         if ip.is_loopback() {
@@ -206,7 +231,11 @@ fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<TcpStream, 
             match dial_via_upstream_proxy(&proxy, host, port) {
                 Ok(s) => {
                     routes.mark_success(&key, "свой прокси");
-                    return Ok(s);
+                    return Ok(DialedTarget {
+                        stream: s,
+                        is_gate: true,
+                        route_ip: None,
+                    });
                 }
                 Err(e) => {
                     warn!(host, "Свой прокси не ответил ({e}), увожу в cooldown");
@@ -233,8 +262,12 @@ fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<TcpStream, 
             match conn {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
-                    routes.mark_success(&key, &format!("Smart-DNS ({provider})"));
-                    return Ok(s);
+                    routes.mark_success(&key, &format!("Smart-DNS ({provider} · {ip})"));
+                    return Ok(DialedTarget {
+                        stream: s,
+                        is_gate: true,
+                        route_ip: Some(ip),
+                    });
                 }
                 Err(e) => {
                     warn!(host, %ip, provider, "Smart-DNS выход отказал ({e}), увожу в cooldown");
@@ -243,16 +276,20 @@ fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<TcpStream, 
             }
         }
 
-        // 3. If a VPN tunnel is currently active (`pin != 0`) and Smart-DNS had no substitution
-        // for this host, connect to genuine Google IPs (resolved over physical ISP to skip Fake-IP)
-        // UNPINNED (`0`) so the connection cleanly rides the active VPN tunnel.
+        // 3. If a VPN tunnel is currently active (`pin != 0`) and Smart-DNS exits were all benched/unavailable,
+        // connect to genuine Google IPs UNPINNED (`0`) so the connection cleanly rides the active VPN tunnel.
         if pin != 0 {
             let genuine = resolve_genuine_ipv4(host, DNS_RESOLVE_TIMEOUT);
             for ip in genuine {
                 let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
                 if let Ok(s) = connect_tcp_pinned(addr, LIVE_CONNECT_BUDGET, 0) {
                     let _ = s.set_nodelay(true);
-                    return Ok(s);
+                    routes.mark_success("vpn:active", "через активный VPN");
+                    return Ok(DialedTarget {
+                        stream: s,
+                        is_gate: true,
+                        route_ip: None,
+                    });
                 }
             }
         }
@@ -265,7 +302,11 @@ fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<TcpStream, 
                 let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
                 if let Ok(s) = TcpStream::connect_timeout(&addr, LIVE_CONNECT_BUDGET) {
                     let _ = s.set_nodelay(true);
-                    return Ok(s);
+                    return Ok(DialedTarget {
+                        stream: s,
+                        is_gate: true,
+                        route_ip: None,
+                    });
                 }
             }
         }
@@ -276,7 +317,11 @@ fn dial_target(host: &str, port: u16, routes: &RouteTable) -> Result<TcpStream, 
     }
 
     // Non-gate hosts (e.g., oauth2.googleapis.com, accounts.google.com, www.googleapis.com)
-    dial_direct_safe(host, port)
+    dial_direct_safe(host, port).map(|stream| DialedTarget {
+        stream,
+        is_gate: false,
+        route_ip: None,
+    })
 }
 
 /// Connects directly to `host:port` while strictly skipping loopback addresses and
@@ -450,7 +495,7 @@ fn dial_via_upstream_proxy(
 }
 
 pub fn pump_bidirectional(mut client: TcpStream, mut upstream: TcpStream) {
-    let Ok(mut c_read) = client.try_clone() else {
+    let Ok(mut c_write) = client.try_clone() else {
         return;
     };
     let Ok(mut u_write) = upstream.try_clone() else {
@@ -458,12 +503,22 @@ pub fn pump_bidirectional(mut client: TcpStream, mut upstream: TcpStream) {
     };
 
     let t = thread::spawn(move || {
-        let _ = io::copy(&mut c_read, &mut u_write);
-        let _ = u_write.shutdown(std::net::Shutdown::Write);
+        match io::copy(&mut client, &mut u_write) {
+            Ok(_) => {
+                let _ = u_write.shutdown(Shutdown::Write);
+            }
+            Err(_) => {
+                let _ = u_write.shutdown(Shutdown::Both);
+            }
+        }
     });
 
-    let _ = io::copy(&mut upstream, &mut client);
-    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = io::copy(&mut upstream, &mut c_write);
+    // Send graceful FIN first, wait briefly so unread client bytes do not trigger a Windows TCP RST,
+    // then full shutdown to release the companion reader thread cleanly.
+    let _ = c_write.shutdown(Shutdown::Write);
+    thread::sleep(Duration::from_millis(40));
+    let _ = c_write.shutdown(Shutdown::Both);
     let _ = t.join();
 }
 
@@ -611,5 +666,165 @@ mod tests {
 
         proxy.stop();
         mock_handle.join().unwrap();
+    }
+
+    #[test]
+    fn simulates_antigravity_live_failover_on_region_400_log_event() {
+        use std::fs::{self, File};
+        use obhod_core::smart_dns::VerifiedSmartDnsCandidate;
+        use crate::ls_log_watch::LogScanner;
+
+        // 1. Bind primary "bad" exit on 127.0.0.2 and secondary "good" exit on 127.0.0.3 (same port)
+        let bad_listener = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let target_port = bad_listener.local_addr().unwrap().port();
+        let good_listener = TcpListener::bind(("127.0.0.3", target_port)).unwrap();
+
+        let bad_handle = thread::spawn(move || {
+            let (mut s, _) = bad_listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut req = [0u8; 128];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 52\r\n\r\nFAILED_PRECONDITION: User location is not supported.",
+            );
+            // Keep pooled socket open until Obhod's LogScanner forcibly evicts it!
+            let mut hold = [0u8; 16];
+            let _ = s.read(&mut hold);
+        });
+
+        let good_handle = thread::spawn(move || {
+            let (mut s, _) = good_listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut req = [0u8; 128];
+            let _ = s.read(&mut req);
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 31\r\n\r\ndata: {\"responseId\":\"sim_ok\"}\n\n",
+            )
+            .unwrap();
+        });
+
+        let pool = SmartDnsPool {
+            version: 4,
+            gate_hosts: vec!["daily-cloudcode-pa.googleapis.com".to_string()],
+            reference_resolvers: vec!["8.8.8.8".to_string()],
+            providers: Vec::new(),
+        };
+        let routes = RouteTable::new(pool, None, None);
+        let bad_ip = Ipv4Addr::new(127, 0, 0, 2);
+        let good_ip = Ipv4Addr::new(127, 0, 0, 3);
+        routes.store_verified_candidates(
+            "daily-cloudcode-pa.googleapis.com",
+            vec![
+                VerifiedSmartDnsCandidate {
+                    provider_name: "sim-ru-exit".to_string(),
+                    substituted_ip: bad_ip,
+                    ttl: 90,
+                    tls_rtt_ms: 50,
+                    use_isp_pin: false,
+                    priority_tier: 0,
+                },
+                VerifiedSmartDnsCandidate {
+                    provider_name: "sim-nl-exit".to_string(),
+                    substituted_ip: good_ip,
+                    ttl: 90,
+                    tls_rtt_ms: 120,
+                    use_isp_pin: false,
+                    priority_tier: 0,
+                },
+            ],
+        );
+
+        let proxy_listener = TcpListener::bind((LISTEN_IP, 0)).unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let mut proxy =
+            LocalConnectProxy::start_with_listener(proxy_listener, proxy_port, routes.clone())
+                .unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "obhod_sim_failover_{}_{}",
+            std::process::id(),
+            proxy_port
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let log_path = tmp_dir.join("language_server.log");
+        File::create(&log_path).unwrap();
+        let mut scanner = LogScanner::new();
+        scanner.poll_paths_and_apply(std::slice::from_ref(&log_path), &routes);
+
+        // 2. First Antigravity connection lands on `bad_ip`, receives HTTP 400 region error, and stays pooled
+        let mut client1 = TcpStream::connect((LISTEN_IP, proxy_port)).unwrap();
+        client1
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let connect_cmd = format!(
+            "CONNECT daily-cloudcode-pa.googleapis.com:{target_port} HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:{target_port}\r\n\r\n"
+        );
+        client1.write_all(connect_cmd.as_bytes()).unwrap();
+        let head1 = read_http_head(&mut client1).unwrap();
+        assert!(String::from_utf8_lossy(&head1).contains("200 Connection Established"));
+
+        client1
+            .write_all(b"POST /v1internal:streamGenerateContent HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut reply1 = [0u8; 256];
+        let n1 = client1.read(&mut reply1).unwrap();
+        let text1 = String::from_utf8_lossy(&reply1[..n1]);
+        assert!(text1.contains("User location is not supported"), "got: {text1}");
+
+        // 3. Antigravity writes the region-400 error to `language_server.log` -> Obhod's LogScanner reacts!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(
+                f,
+                "I1219 13:34:25.000000 1 http_helpers.go:844] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent"
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "E1219 13:34:26.000000 1 errorreport.go:287] FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+            )
+            .unwrap();
+        }
+        scanner.poll_paths_and_apply(std::slice::from_ref(&log_path), &routes);
+
+        // Verify `bad_ip` is benched AND pooled `client1` socket was forcibly closed!
+        assert!(routes.is_ip_refused(bad_ip));
+        let mut eof_check = [0u8; 16];
+        assert!(matches!(client1.read(&mut eof_check), Ok(0) | Err(_)));
+
+        // 4. Antigravity immediately retries CONNECT -> automatically routed to `good_ip` (NL exit)!
+        let mut client2 = TcpStream::connect((LISTEN_IP, proxy_port)).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client2.write_all(connect_cmd.as_bytes()).unwrap();
+        let head2 = read_http_head(&mut client2).unwrap();
+        assert!(String::from_utf8_lossy(&head2).contains("200 Connection Established"));
+
+        client2
+            .write_all(b"POST /v1internal:streamGenerateContent HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut reply2 = [0u8; 256];
+        let n2 = client2.read(&mut reply2).unwrap();
+        let text2 = String::from_utf8_lossy(&reply2[..n2]);
+        assert!(text2.contains("HTTP/1.1 200 OK") && text2.contains("sim_ok"), "got: {text2}");
+
+        // 5. Antigravity logs `ResponseID:` -> `good_ip` becomes model-proven!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(
+                f,
+                "I1219 13:34:28.000000 1 http_helpers.go:844] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse ResponseID: sim_ok"
+            )
+            .unwrap();
+        }
+        scanner.poll_paths_and_apply(std::slice::from_ref(&log_path), &routes);
+        assert!(routes.is_ip_proven(good_ip));
+
+        drop(client2);
+        proxy.stop();
+        bad_handle.join().unwrap();
+        good_handle.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

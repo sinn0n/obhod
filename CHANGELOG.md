@@ -2,6 +2,21 @@
 
 Все заметные изменения проекта `Obhod` фиксируются в этом файле по этапам разработки.
 
+## [1.3.0] - 2026-12-19
+
+### Исправлено (Самоудаление `ObhodService` при обновлении и ошибка `region-400` в Antigravity)
+* **Исправлено обновление службы `ObhodService` без ошибки Win32 `1072`:** `install_windows_service()` теперь обновляет существующую службу на месте через `ChangeServiceConfigW` (вместо `DeleteService` + мгновенного `CreateServiceW`, из-за которого при обновлении служба помечалась `MARKED_FOR_DELETE` и исчезала), ждёт фактического перехода в `SERVICE_RUNNING`, а запуск с UAC в UI передаёт явные `--bundle-dir` / `--data-dir` с ожиданием кода возврата (`-Wait -PassThru`).
+* **Пул постоянных HTTP/2 DoH-соединений и мульти-выходы Smart-DNS (`doh_h2.rs`, `smart_dns.rs`):**
+  * Клиент HTTP/2 DoH переведён на переиспользование тёплых TLS+H2 соединений (`stream_id = 1, 3, 5...` + TLS session resumption), что исключает срабатывание защиты от SYN-штормов на `dns.dns-ai.ru`.
+  * Добавлено обнаружение всех независимых выходных узлов (включая прямой европейский узел в Амстердаме `31.58.216.201`, RFC 7871 ECS-выходы `147.45.157.50`, а также резервные DoH-пулы `dns.malw.link` и `eu.geohide.ru`) с реальной HTTP-проверкой `POST /v1internal:loadCodeAssist` (`Server: ESF`) на каждом кандидате.
+* **Живой мониторинг `language_server.log` и мгновенное автопереключение при `region-400` (`ls_log_watch.rs`, `route_table.rs`):**
+  * Служба `ObhodService` (включая режим `LocalSystem` по всем профилям `C:\Users\*\AppData\Roaming\Antigravity*\logs`) каждые 2 секунды отслеживает новые строки `User location is not supported` / `UNSUPPORTED_LOCATION`: мгновенно закрывает старые пуловые TCP-туннели (`Shutdown::Both`), отправляет отказавший IP в карантин и переключает следующий запрос Antigravity на рабочий резервный выход; а при появлении ответа модели (`streamGenerateContent ... ResponseID:`) закрепляет маршрут как проверенный (`✓ ответ модели`).
+
+### Добавлено (Поддержка Telegram и симуляция подключения Antigravity)
+* **Поддержка Telegram (`bundle/configs/profiles/telegram.json` + карточка на главной панели):**
+  * Обход для **Telegram Desktop** (официальные подсети DC1–DC5 `AS62041`/`AS62014` на портах `80, 443, 5222, 8443`, обработка только первых пакетов `--out-range=-d10`), **Telegram Web** (`telegram.org`, `web.telegram.org`, `t.me`, `telesco.pe`, `cdn-telegram.org`) и **голосовых звонков Telegram** (`STUN UDP 596-599, 1400`). Влияние на пинг в играх — строго **`+0 мс`**.
+* **Полная имитация подключения Antigravity (`obhod-service.exe simulate-antigravity`) и новые автотесты:** 4-этапная live-симуляция реального трафика Antigravity (обновление OAuth-токена `oauth2.googleapis.com/token`, RPC `loadCodeAssist` на `daily-cloudcode-pa` и `cloudcode-pa`, а также боевая симуляция `region-400` с живым переключением на выход #2).
+
 ## [1.2.0] - 2026-12-19
 
 ### Исправлено и переработано (Надёжный контур Google Antigravity)

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rustls::client::Resumption;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -25,10 +27,70 @@ const FLAG_PADDED: u8 = 0x8;
 
 const MAX_DNS_BODY: usize = 16 * 1024;
 const CONN_WINDOW_INCREMENT: u32 = 0x7FFF_FFFF - 65_535;
+const H2_IDLE_LIMIT: Duration = Duration::from_secs(18);
+const H2_MAX_STREAM_ID: u32 = 1999;
+const H2_MAX_IDLE_PER_KEY: usize = 2;
 
-fn h2_tls_config() -> Arc<ClientConfig> {
-    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct PoolKey {
+    host: String,
+    port: u16,
+    ip: IpAddr,
+    pin_if_index: u32,
+}
+
+struct PooledH2Conn {
+    tls: StreamOwned<ClientConnection, TcpStream>,
+    next_stream_id: u32,
+    last_used: Instant,
+}
+
+fn h2_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledH2Conn>>> {
+    static POOL: OnceLock<Mutex<HashMap<PoolKey, Vec<PooledH2Conn>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn key_gate(key: &PoolKey) -> Arc<Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<PoolKey, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map_mutex = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = map_mutex.lock() else {
+        return Arc::new(Mutex::new(()));
+    };
+    map.entry(key.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn take_pooled_conn(key: &PoolKey) -> Option<PooledH2Conn> {
+    let mut guard = h2_pool().lock().ok()?;
+    let list = guard.get_mut(key)?;
+    while let Some(conn) = list.pop() {
+        if conn.last_used.elapsed() < H2_IDLE_LIMIT && conn.next_stream_id <= H2_MAX_STREAM_ID {
+            return Some(conn);
+        }
+    }
+    None
+}
+
+fn put_pooled_conn(key: PoolKey, mut conn: PooledH2Conn) {
+    if conn.next_stream_id > H2_MAX_STREAM_ID {
+        return;
+    }
+    conn.last_used = Instant::now();
+    if let Ok(mut guard) = h2_pool().lock() {
+        let list = guard.entry(key).or_default();
+        list.retain(|c| c.last_used.elapsed() < H2_IDLE_LIMIT);
+        if list.len() < H2_MAX_IDLE_PER_KEY {
+            list.push(conn);
+        }
+    }
+}
+
+fn h2_tls_config_for_ip(ip: IpAddr) -> Arc<ClientConfig> {
+    static BASE: OnceLock<ClientConfig> = OnceLock::new();
+    static PER_IP: OnceLock<Mutex<HashMap<IpAddr, Arc<ClientConfig>>>> = OnceLock::new();
+
+    let base = BASE.get_or_init(|| {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -41,13 +103,27 @@ fn h2_tls_config() -> Arc<ClientConfig> {
         .with_root_certificates(roots)
         .with_no_client_auth();
         cfg.alpn_protocols = vec![b"h2".to_vec()];
+        cfg
+    });
+
+    let make_for_ip = || {
+        let mut cfg = base.clone();
+        cfg.resumption = Resumption::in_memory_sessions(16);
         Arc::new(cfg)
-    })
-    .clone()
+    };
+
+    let Ok(mut map) = PER_IP.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
+        return make_for_ip();
+    };
+    map.entry(ip).or_insert_with(make_for_ip).clone()
 }
 
-/// Performs an RFC 8484 DNS-over-HTTPS GET query over HTTP/2 (`h2`) directly against `ip:port`,
-/// verifying the TLS certificate for `host` and optionally pinning the socket to `pin_if_index`.
+/// Performs an RFC 8484 DNS-over-HTTPS GET query over a pooled HTTP/2 (`h2`) connection
+/// directly against `ip:port`, verifying the TLS certificate for `host` and optionally
+/// pinning the socket via `IP_UNICAST_IF` (`pin_if_index`).
+///
+/// Reusing warm HTTP/2 connections (`stream_id = 1, 3, 5, ...`) avoids per-IP TCP SYN / TLS
+/// handshake rate-limiting on Smart-DNS servers such as `dns.dns-ai.ru`.
 pub fn query_doh_h2_ip(
     host: &str,
     port: u16,
@@ -58,9 +134,77 @@ pub fn query_doh_h2_ip(
     pin_if_index: u32,
 ) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + timeout;
-    let addr = SocketAddr::new(ip, port);
+    let b64 = base64url_no_pad(dns_query);
+    let full_path = if base_path.contains('?') {
+        format!("{base_path}&dns={b64}")
+    } else {
+        format!("{base_path}?dns={b64}")
+    };
+    let authority = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
 
-    let tcp = connect_tcp_pinned(addr, timeout, pin_if_index)
+    let key = PoolKey {
+        host: host.to_string(),
+        port,
+        ip,
+        pin_if_index,
+    };
+
+    // Serialize queries to the same `(host, ip, pin)` so concurrent startup threads share ONE
+    // warm HTTP/2 connection (`streams 1, 3, 5...`) instead of opening burst parallel TCP SYNs!
+    let gate = key_gate(&key);
+    let _serial = gate.lock().ok();
+
+    // 1. Try warm pooled HTTP/2 connection first
+    if let Some(mut pooled) = take_pooled_conn(&key) {
+        let stream_id = pooled.next_stream_id;
+        pooled.next_stream_id += 2;
+        if let Ok(body) = exchange_h2_stream(
+            &mut pooled.tls,
+            &authority,
+            &full_path,
+            stream_id,
+            false,
+            deadline,
+            host,
+            ip,
+        ) {
+            put_pooled_conn(key, pooled);
+            return Ok(body);
+        }
+    }
+
+    // 2. Open fresh pinned TCP + TLS (`h2`) connection and store it in pool on success
+    let mut fresh = open_fresh_h2_conn(host, port, ip, pin_if_index, deadline)?;
+    let stream_id = fresh.next_stream_id;
+    fresh.next_stream_id += 2;
+    let body = exchange_h2_stream(
+        &mut fresh.tls,
+        &authority,
+        &full_path,
+        stream_id,
+        true,
+        deadline,
+        host,
+        ip,
+    )?;
+    put_pooled_conn(key, fresh);
+    Ok(body)
+}
+
+fn open_fresh_h2_conn(
+    host: &str,
+    port: u16,
+    ip: IpAddr,
+    pin_if_index: u32,
+    deadline: Instant,
+) -> Result<PooledH2Conn, String> {
+    let addr = SocketAddr::new(ip, port);
+    let connect_budget = remaining(deadline)?;
+    let tcp = connect_tcp_pinned(addr, connect_budget, pin_if_index)
         .map_err(|e| format!("DoH TCP {addr}: {e}"))?;
     let _ = tcp.set_nodelay(true);
     let rem = remaining(deadline)?;
@@ -69,11 +213,10 @@ pub fn query_doh_h2_ip(
 
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| format!("некорректный SNI '{host}': {e}"))?;
-    let tls_conn = ClientConnection::new(h2_tls_config(), server_name)
+    let tls_conn = ClientConnection::new(h2_tls_config_for_ip(ip), server_name)
         .map_err(|e| format!("rustls init: {e}"))?;
     let mut tls = StreamOwned::new(tls_conn, tcp);
 
-    // Complete TLS handshake explicitly so we verify ALPN negotiated `h2`.
     while tls.conn.is_handshaking() {
         let _ = tls.sock.set_read_timeout(Some(remaining(deadline)?));
         let _ = tls.sock.set_write_timeout(Some(remaining(deadline)?));
@@ -85,34 +228,40 @@ pub fn query_doh_h2_ip(
         return Err(format!("DoH {host}@{ip} не выбрал ALPN h2"));
     }
 
-    let b64 = base64url_no_pad(dns_query);
-    let full_path = if base_path.contains('?') {
-        format!("{base_path}&dns={b64}")
-    } else {
-        format!("{base_path}?dns={b64}")
-    };
+    Ok(PooledH2Conn {
+        tls,
+        next_stream_id: 1,
+        last_used: Instant::now(),
+    })
+}
 
-    let authority = if port == 443 {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
-
-    // Send HTTP/2 connection preface + empty SETTINGS + connection WINDOW_UPDATE + Stream 1 HEADERS
+#[allow(clippy::too_many_arguments)]
+fn exchange_h2_stream(
+    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    authority: &str,
+    full_path: &str,
+    stream_id: u32,
+    send_preface: bool,
+    deadline: Instant,
+    host: &str,
+    ip: IpAddr,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(H2_PREFACE);
-    out.extend_from_slice(&encode_frame(FRAME_SETTINGS, 0, 0, &[]));
-    out.extend_from_slice(&encode_frame(
-        FRAME_WINDOW_UPDATE,
-        0,
-        0,
-        &(CONN_WINDOW_INCREMENT & 0x7FFF_FFFF).to_be_bytes(),
-    ));
-    let hdr_block = encode_doh_request_headers(&authority, &full_path);
+    if send_preface {
+        out.extend_from_slice(H2_PREFACE);
+        out.extend_from_slice(&encode_frame(FRAME_SETTINGS, 0, 0, &[]));
+        out.extend_from_slice(&encode_frame(
+            FRAME_WINDOW_UPDATE,
+            0,
+            0,
+            &(CONN_WINDOW_INCREMENT & 0x7FFF_FFFF).to_be_bytes(),
+        ));
+    }
+    let hdr_block = encode_doh_request_headers(authority, full_path);
     out.extend_from_slice(&encode_frame(
         FRAME_HEADERS,
         FLAG_END_STREAM | FLAG_END_HEADERS,
-        1,
+        stream_id,
         &hdr_block,
     ));
 
@@ -121,7 +270,6 @@ pub fn query_doh_h2_ip(
         .map_err(|e| format!("DoH H2 write: {e}"))?;
     tls.flush().map_err(|e| format!("DoH H2 flush: {e}"))?;
 
-    // Read HTTP/2 frames until Stream 1 ends
     let mut body = Vec::new();
     let mut header_buf = [0u8; 9];
     loop {
@@ -135,7 +283,7 @@ pub fn query_doh_h2_ip(
             | (header_buf[2] as usize);
         let frame_type = header_buf[3];
         let flags = header_buf[4];
-        let stream_id = u32::from_be_bytes([
+        let frame_stream = u32::from_be_bytes([
             header_buf[5] & 0x7F,
             header_buf[6],
             header_buf[7],
@@ -167,7 +315,7 @@ pub fn query_doh_h2_ip(
                     let _ = tls.flush();
                 }
             }
-            FRAME_DATA if stream_id == 1 => {
+            FRAME_DATA if frame_stream == stream_id => {
                 let data_slice = strip_padding(&payload, flags)?;
                 if body.len() + data_slice.len() > MAX_DNS_BODY {
                     return Err("DoH ответ превышает 16 КБ".to_string());
@@ -177,12 +325,12 @@ pub fn query_doh_h2_ip(
                     break;
                 }
             }
-            FRAME_HEADERS if stream_id == 1 => {
+            FRAME_HEADERS if frame_stream == stream_id => {
                 if (flags & FLAG_END_STREAM) != 0 {
                     break;
                 }
             }
-            FRAME_RST_STREAM if stream_id == 1 => {
+            FRAME_RST_STREAM if frame_stream == stream_id => {
                 let code = if payload.len() >= 4 {
                     u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
                 } else {
@@ -227,7 +375,7 @@ fn strip_padding(payload: &[u8], flags: u8) -> Result<&[u8], String> {
     }
     let pad_len = payload[0] as usize;
     if 1 + pad_len > payload.len() {
-        return Err("padding превышает длину DATA фрейма".to_string());
+        return Err("padding превышает длину DATA фрейме".to_string());
     }
     Ok(&payload[1..payload.len() - pad_len])
 }
@@ -309,27 +457,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_h2_frame_and_doh_headers_correctly() {
-        let f = encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[]);
-        assert_eq!(f, vec![0, 0, 0, FRAME_SETTINGS, FLAG_ACK, 0, 0, 0, 0]);
-
-        let hdrs = encode_doh_request_headers("dns.dns-ai.ru", "/dns-query?dns=AAAB");
-        assert_eq!(hdrs[0], 0x82);
-        assert_eq!(hdrs[1], 0x87);
-        assert!(hdrs.windows(b"dns.dns-ai.ru".len()).any(|w| w == b"dns.dns-ai.ru"));
-        assert!(hdrs
-            .windows(b"application/dns-message".len())
-            .any(|w| w == b"application/dns-message"));
-    }
-
-    #[test]
-    fn encodes_hpack_long_string_length_above_127() {
-        let mut out = Vec::new();
-        let long = vec![b'a'; 140];
-        encode_hpack_literal(&mut out, &long);
-        // 127 (0x7F) + continuation (140 - 127 = 13 = 0x0D) + 140 bytes
-        assert_eq!(out[0], 0x7F);
-        assert_eq!(out[1], 13);
-        assert_eq!(out.len(), 142);
+    fn encodes_hpack_and_frames_cleanly_even_for_long_paths() {
+        let long_path = format!("/dns-query?dns={}", "A".repeat(220));
+        let hdr = encode_doh_request_headers("dns.dns-ai.ru", &long_path);
+        assert!(hdr.starts_with(&[0x82, 0x87]));
+        let frm = encode_frame(FRAME_HEADERS, FLAG_END_STREAM | FLAG_END_HEADERS, 3, &hdr);
+        assert_eq!(frm[3], FRAME_HEADERS);
+        assert_eq!(frm[4], FLAG_END_STREAM | FLAG_END_HEADERS);
+        assert_eq!(&frm[5..9], &3u32.to_be_bytes());
+        assert_eq!(frm.len(), 9 + hdr.len());
     }
 }

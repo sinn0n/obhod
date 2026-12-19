@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Position = 0)]
-    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "smart-dns", "update-configs", "check-updates", "auto-test", "run", "daemon", "ui", "stop", "rollback")]
+    [ValidateSet("test", "build", "release", "verify", "list", "dry-run", "status", "diagnose", "ping", "processes", "smart-dns", "simulate", "update-configs", "check-updates", "auto-test", "run", "daemon", "ui", "stop", "rollback")]
     [string]$Action = "verify",
 
     [Parameter(Position = 1)]
@@ -34,6 +34,7 @@ switch ($Action) {
     "ping"      { Ensure-Built; & $exe ping; exit $LASTEXITCODE }
     "processes" { Ensure-Built; & $exe processes; exit $LASTEXITCODE }
     "smart-dns"      { Ensure-Built; & $exe test-smart-dns; exit $LASTEXITCODE }
+    "simulate"       { Ensure-Built; & $exe simulate-antigravity; exit $LASTEXITCODE }
     "update-configs" { Ensure-Built; & $exe update-configs --force; exit $LASTEXITCODE }
     "check-updates"  { Ensure-Built; & $exe check-updates; exit $LASTEXITCODE }
     "auto-test" {

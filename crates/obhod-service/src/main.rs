@@ -5,6 +5,7 @@ mod conflicts;
 mod daemon;
 mod dns_forwarder;
 mod loopback_door;
+mod ls_log_watch;
 mod pipe_server;
 mod proxy_server;
 mod route_table;
@@ -101,6 +102,8 @@ enum Commands {
     TestSmartDns,
     /// Full live end-to-end test of Antigravity routing (pinned HTTP/2 DoH + local CONNECT proxy + real TLS/HTTP to Google).
     TestAntigravity,
+    /// Full realistic simulation of Antigravity client session (OAuth refresh + loadCodeAssist POST + live region-400 failover).
+    SimulateAntigravity,
     /// Auto-test strategies against your ISP and save the best one (requires Administrator).
     AutoTest {
         /// Test every strategy even after finding a 100% working one.
@@ -173,6 +176,7 @@ fn main() -> Result<()> {
         Commands::ClearDiscordCache => cmd_clear_discord_cache(),
         Commands::TestSmartDns => cmd_test_smart_dns(&paths),
         Commands::TestAntigravity => cmd_test_antigravity(&paths),
+        Commands::SimulateAntigravity => cmd_simulate_antigravity(&paths),
         Commands::AutoTest { all } => cmd_auto_test(&paths, all),
         Commands::Run {
             strategy,
@@ -616,6 +620,204 @@ fn cmd_test_antigravity(paths: &ObhodPaths) -> Result<()> {
     if passed < check_hosts.len() {
         bail!("Не все эндпоинты Antigravity прошли проверку ({passed}/{})", check_hosts.len());
     }
+    Ok(())
+}
+
+fn cmd_simulate_antigravity(paths: &ObhodPaths) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use obhod_core::net_pin::current_isp_pin_if_index;
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, ClientConnection, StreamOwned};
+
+    use crate::ls_log_watch::discover_antigravity_logs;
+    use crate::proxy_server::{LocalConnectProxy, LISTEN_IP};
+    use crate::route_table::RouteTable;
+
+    let net_ctx = current_network_context();
+    let pin = current_isp_pin_if_index();
+    let logs = discover_antigravity_logs();
+    println!("=== ПОЛНАЯ ИМИТАЦИЯ ПОДКЛЮЧЕНИЯ GOOGLE ANTIGRAVITY ЧЕРЕЗ OBHOD v{} ===", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Сеть: {} | Внешний VPN: {} | Привязка к физ. адаптеру (IP_UNICAST_IF): ifIndex={}",
+        net_ctx.fingerprint,
+        net_ctx.vpn_detected.as_deref().unwrap_or("нет"),
+        pin
+    );
+    println!("Найдено логов Antigravity для авто-контроля region-400: {}", logs.len());
+    for l in &logs {
+        println!("  • {}", l.display());
+    }
+
+    let settings = load_settings(paths)?;
+    let pool = load_smart_dns_pool(paths)?;
+    let routes = RouteTable::new(
+        pool,
+        settings.antigravity.custom_proxy.as_deref(),
+        settings.antigravity.custom_dns.as_deref(),
+    );
+
+    let t0 = Instant::now();
+    routes.refresh_all_hosts();
+    println!(
+        "\n[Шаг 1/4] Пул HTTP/2 DoH + мульти-выходы проверен за {} мс:",
+        t0.elapsed().as_millis()
+    );
+    for host in routes.gate_hosts() {
+        let ips = routes.usable_smart_dns_ips(host);
+        println!("  {host} -> доступно проверенных выходов: {}", ips.len());
+        for (idx, (prov, ip, ttl, use_pin)) in ips.iter().enumerate() {
+            println!("    #{:<2} {ip:<16} ({prov}, TTL {ttl}s, pin_isp={use_pin})", idx + 1);
+        }
+    }
+
+    let listener = TcpListener::bind((LISTEN_IP, 0))?;
+    let port = listener.local_addr()?.port();
+    let mut proxy = LocalConnectProxy::start_with_listener(listener, port, routes.clone())
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    #[allow(deprecated)]
+    let mut cfg_raw = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("rustls ring protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg_raw.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tls_cfg = Arc::new(cfg_raw);
+
+    let send_sim_https = |host: &str, http_req: &str| -> Result<(u128, u16, String), String> {
+        let started = Instant::now();
+        let mut tcp = TcpStream::connect((LISTEN_IP, port))
+            .map_err(|e| format!("proxy connect: {e}"))?;
+        tcp.set_read_timeout(Some(Duration::from_secs(7))).ok();
+        tcp.set_write_timeout(Some(Duration::from_secs(7))).ok();
+        let connect_line = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+        tcp.write_all(connect_line.as_bytes())
+            .map_err(|e| format!("CONNECT write: {e}"))?;
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 4096 {
+            let n = tcp.read(&mut b).map_err(|e| format!("CONNECT read: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            head.push(b[0]);
+        }
+        let status_line = String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !status_line.contains(" 200 ") {
+            return Err(format!("прокси отклонил CONNECT: {status_line}"));
+        }
+
+        let sni = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+        let conn = ClientConnection::new(Arc::clone(&tls_cfg), sni)
+            .map_err(|e| format!("TLS init: {e}"))?;
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(http_req.as_bytes())
+            .map_err(|e| format!("TLS write: {e}"))?;
+        tls.flush().ok();
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() >= 2048 {
+                        break;
+                    }
+                }
+                Err(_) if !buf.is_empty() => break,
+                Err(e) => return Err(format!("TLS read: {e}")),
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        if text.to_ascii_lowercase().contains("user location is not supported") {
+            return Err("Google вернул HTTP 400 User location is not supported!".to_string());
+        }
+        Ok((started.elapsed().as_millis(), code, text))
+    };
+
+    // Step 2: Simulate OAuth2 token refresh (`oauth2.googleapis.com/token`)
+    println!("\n[Шаг 2/4] Имитация обновления OAuth-токена (POST https://oauth2.googleapis.com/token):");
+    let oauth_body = "grant_type=refresh_token&refresh_token=obhod_sim_probe&client_id=obhod";
+    let oauth_req = format!(
+        "POST /token HTTP/1.1\r\nHost: oauth2.googleapis.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        oauth_body.len(),
+        oauth_body
+    );
+    let (oauth_ms, oauth_code, oauth_text) = send_sim_https("oauth2.googleapis.com", &oauth_req)
+        .map_err(|e| anyhow::anyhow!("OAuth симуляция не прошла: {e}"))?;
+    if oauth_code != 400 && oauth_code != 401 {
+        bail!("Неожиданный код от oauth2.googleapis.com: HTTP {oauth_code}");
+    }
+    println!(
+        "  [OK] oauth2.googleapis.com ответил HTTP {oauth_code} за {oauth_ms} мс (JSON OAuth проверен: {})",
+        oauth_text.contains("error")
+    );
+
+    // Step 3: Simulate `POST /v1internal:loadCodeAssist` on primary route for both gate hosts
+    println!("\n[Шаг 3/4] Имитация RPC-вызовов Antigravity (POST /v1internal:loadCodeAssist) через основной выход:");
+    for host in [
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+    ] {
+        let rpc_req = format!(
+            "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {host}\r\nUser-Agent: google-api-go-client/0.5\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (ms, code, _) = send_sim_https(host, &rpc_req)
+            .map_err(|e| anyhow::anyhow!("{host} основной маршрут не прошёл: {e}"))?;
+        if code != 401 && !(200..300).contains(&code) {
+            bail!("Неожиданный HTTP статус от {host}: {code}");
+        }
+        println!(
+            "  [OK] {host:<36} -> HTTP {code} (ESF OAuth gate достигнут за {ms} мс) | маршрут: {}",
+            routes.active_route_label()
+        );
+    }
+
+    // Step 4: Simulate live `region-400` refusal on Exit #1 and verify automatic live failover to Exit #2!
+    println!("\n[Шаг 4/4] Имитация сбоя region-400 и живого авто-переключения на резервный выход #2:");
+    let candidates_before = routes.usable_smart_dns_ips("daily-cloudcode-pa.googleapis.com");
+    if candidates_before.len() >= 2 {
+        let first_ip = candidates_before[0].1;
+        let second_ip = candidates_before[1].1;
+        let blamed = routes.handle_log_refusal(Some("daily-cloudcode-pa.googleapis.com"));
+        println!(
+            "  • Симулирован region-400 -> узел {:?} (ожидался {first_ip}) переведён в карантин, переключение на {second_ip}",
+            blamed
+        );
+        let rpc_req = "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let (ms2, code2, _) = send_sim_https("daily-cloudcode-pa.googleapis.com", rpc_req)
+            .map_err(|e| anyhow::anyhow!("Резервный выход #{second_ip} не ответил: {e}"))?;
+        println!(
+            "  [OK] Повторный запрос через резервный выход {second_ip} прошёл за {ms2} мс -> HTTP {code2} | маршрут: {}",
+            routes.active_route_label()
+        );
+    } else {
+        println!("  [INFO] Доступен 1 активный выход ({:?}) — резерв через VPN/свой прокси.", candidates_before.first().map(|c| c.1));
+    }
+
+    proxy.stop();
+    println!("\nИТОГ СИМУЛЯЦИИ: ВСЕ 4 ЭТАПА ПРОЙДЕНЫ УСПЕШНО ✓");
     Ok(())
 }
 

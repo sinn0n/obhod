@@ -177,6 +177,7 @@ pub fn measure_standard_pings(baselines: &[(String, u32)]) -> Vec<PingSample> {
         ("Apex / EA", "gosredirector.ea.com", 443u16),
         ("Cloudflare EU", "1.1.1.1", 443u16),
         ("Discord Gateway", "gateway.discord.gg", 443u16),
+        ("Telegram", "web.telegram.org", 443u16),
         ("YouTube", "www.youtube.com", 443u16),
     ];
 
@@ -213,6 +214,10 @@ pub fn run_service_probes(settings: &AppSettings) -> Vec<ProbeTargetResult> {
     }
     if settings.profiles.youtube {
         specs.push(("youtube", "www.youtube.com", 443, false));
+    }
+    if settings.profiles.telegram {
+        specs.push(("telegram", "web.telegram.org", 443, false));
+        specs.push(("telegram", "t.me", 443, false));
     }
 
     let handles: Vec<_> = specs

@@ -117,15 +117,24 @@ pub fn find_service_exe() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
-/// Launches `obhod-service.exe <args>` with UAC elevation (`Start-Process -Verb RunAs`).
+/// Launches `obhod-service.exe <args>` with UAC elevation (`Start-Process -Verb RunAs -Wait`),
+/// passing explicit `--bundle-dir` and `--data-dir` and checking the elevated process exit code.
 pub fn launch_service_elevated(args: &str) -> Result<String, String> {
     let Some(svc_exe) = find_service_exe() else {
         return Err("Не найден obhod-service.exe рядом с obhod-ui.exe".to_string());
     };
+    let full_args = match obhod_core::paths::ObhodPaths::resolve(None, None) {
+        Ok(p) => format!(
+            "--bundle-dir \"{}\" --data-dir \"{}\" {args}",
+            p.bundle_dir.display(),
+            p.data_dir.display()
+        ),
+        Err(_) => args.to_string(),
+    };
     let ps_cmd = format!(
-        "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs",
+        "$p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru; if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode",
         svc_exe.display().to_string().replace('\'', "''"),
-        args.replace('\'', "''")
+        full_args.replace('\'', "''")
     );
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
@@ -134,9 +143,11 @@ pub fn launch_service_elevated(args: &str) -> Result<String, String> {
         .map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
 
     if out.status.success() {
-        Ok(format!("Запущена команда службы: {args}"))
+        Ok(format!("Команда службы выполнена успешно: {args}"))
     } else {
-        Err("Запрос прав администратора отменён или завершился ошибкой.".to_string())
+        Err(format!(
+            "Команда службы '{args}' завершилась ошибкой или запрос прав администратора был отменён."
+        ))
     }
 }
 

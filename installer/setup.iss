@@ -2,7 +2,7 @@
 ; Builds Obhod_setup.exe from `dist/portable/`
 
 #define MyAppName "Obhod"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "sinn0n"
 #define MyAppURL "https://github.com/sinn0n/obhod"
 #define MyAppExeName "obhod-ui.exe"
@@ -68,7 +68,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  // Stop running Obhod UI and Windows service cleanly before upgrading files in-place
-  Exec(ExpandConstant('{cmd}'), '/c taskkill /IM obhod-ui.exe /F & sc stop ObhodService & timeout /t 2 /nobreak >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Stop running Obhod UI and Windows service cleanly before upgrading files in-place (never DeleteService here!)
+  Exec(ExpandConstant('{cmd}'), '/c taskkill /IM obhod-ui.exe /F & sc stop ObhodService & timeout /t 3 /nobreak >nul & taskkill /IM obhod-service.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;

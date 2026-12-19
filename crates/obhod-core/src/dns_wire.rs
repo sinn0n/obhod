@@ -33,6 +33,29 @@ pub fn build_a_query(tx_id: u16, host: &str) -> Vec<u8> {
     pkt
 }
 
+/// Builds a recursive DNS A-record query carrying an RFC 7871 EDNS0 Client Subnet (`/24`) option
+/// so Geo-aware Smart-DNS servers can return non-RU/alternate egress proxy nodes.
+pub fn build_a_query_with_ecs(tx_id: u16, host: &str, ecs_prefix_24: [u8; 3]) -> Vec<u8> {
+    let mut pkt = build_a_query(tx_id, host);
+    // ARCOUNT = 1
+    pkt[10] = 0x00;
+    pkt[11] = 0x01;
+    // OPT pseudo-RR (RFC 6891 + RFC 7871): root name (0x00), TYPE=41, UDP payload=1232, flags=0
+    pkt.push(0x00);
+    pkt.extend_from_slice(&41u16.to_be_bytes());
+    pkt.extend_from_slice(&1232u16.to_be_bytes());
+    pkt.extend_from_slice(&0u32.to_be_bytes());
+    // RDLENGTH = 11: OPTION-CODE=8 (ECS), OPTION-LEN=7, FAMILY=1 (IPv4), SRC=24, SCOPE=0, 3 octets
+    pkt.extend_from_slice(&11u16.to_be_bytes());
+    pkt.extend_from_slice(&8u16.to_be_bytes());
+    pkt.extend_from_slice(&7u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.push(24);
+    pkt.push(0);
+    pkt.extend_from_slice(&ecs_prefix_24);
+    pkt
+}
+
 /// Builds a minimal A-record response for a given incoming query (for synthetic/loopback answers).
 pub fn build_a_response(query: &[u8], ip: Ipv4Addr, ttl: u32) -> Option<Vec<u8>> {
     if query.len() < 12 {

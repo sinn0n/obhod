@@ -1143,11 +1143,12 @@ impl ObhodApp {
         let apex_ping = self.ping_for("apex");
         let discord_ping = self.ping_for("discord");
         let youtube_ping = self.ping_for("youtube");
+        let telegram_ping = self.ping_for("telegram");
         let ag_route = self
             .status
             .as_ref()
             .and_then(|s| s.antigravity_route.clone())
-            .unwrap_or_else(|| "dns.dns-ai.ru (HTTP/2 DoH)".to_string());
+            .unwrap_or_else(|| "Smart-DNS (мульти-выход HTTP/2 DoH)".to_string());
         let ag_port = self
             .status
             .as_ref()
@@ -1294,6 +1295,33 @@ impl ObhodApp {
                         }
                     });
             });
+        });
+
+        ui.add_space(10.0);
+
+        // Card 5: Telegram (Desktop + Web + Media & Voice Calls)
+        let accent_telegram = Color32::from_rgb(42, 171, 238);
+        accent_card(ui, accent_telegram, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Telegram").size(15.0).strong());
+                ui.label(
+                    RichText::new("Desktop · Web · Медиа и Звонки")
+                        .size(12.0)
+                        .color(accent_telegram),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut self.settings.profiles.telegram).changed() {
+                        settings_changed = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Прямые DC1–DC5 + MTProto/TLS + STUN звонков · RTT: {telegram_ping} · Пинг в играх: +0 мс"
+                ))
+                .size(12.5)
+                .color(TEXT_MUTED),
+            );
         });
 
         if settings_changed && self.service_online {
@@ -1959,8 +1987,8 @@ fn main() -> eframe::Result {
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Obhod — Discord · Apex Legends · Antigravity")
-        .with_inner_size([860.0, 590.0])
+        .with_title("Obhod — Discord · Apex Legends · Telegram · Antigravity")
+        .with_inner_size([860.0, 620.0])
         .with_min_inner_size([740.0, 500.0])
         .with_visible(!start_minimized);
     if let Some(icon) = build_window_icon() {

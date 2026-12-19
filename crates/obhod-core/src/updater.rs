@@ -28,6 +28,7 @@ const HOT_CONFIG_FILES: &[(&str, bool)] = &[
     ("profiles/discord.json", true),
     ("profiles/apex.json", true),
     ("profiles/youtube.json", true),
+    ("profiles/telegram.json", true),
     ("lists/hosts-discord.txt", false),
     ("lists/list-exclude.txt", false),
     ("lists/list-general.txt", false),

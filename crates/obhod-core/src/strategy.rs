@@ -26,7 +26,7 @@ pub enum StrategyError {
     StrategyNotFound(String),
     #[error("некорректный диапазон портов '{0}'")]
     InvalidPortRange(String),
-    #[error("не выбран ни один активный профиль (Discord / Apex / YouTube / Свои)")]
+    #[error("не выбран ни один активный профиль (Discord / Apex / YouTube / Telegram / Свои)")]
     NoActiveProfiles,
 }
 
@@ -188,7 +188,7 @@ pub fn compile_winws_command(
     ensure_data_layout(paths)?;
 
     let p = &settings.profiles;
-    if !p.discord && !p.apex && !p.youtube && !p.custom {
+    if !p.discord && !p.apex && !p.youtube && !p.telegram && !p.custom {
         return Err(StrategyError::NoActiveProfiles);
     }
 
@@ -203,6 +203,7 @@ pub fn compile_winws_command(
     let mut active_domains = BTreeSet::new();
     let mut active_google = BTreeSet::new();
     let mut active_ipset = BTreeSet::new();
+    let mut active_telegram_ipset = BTreeSet::new();
     let mut exclude_domains = BTreeSet::new();
     let mut exclude_ips = BTreeSet::new();
     let mut hosts_entries = Vec::new();
@@ -220,6 +221,8 @@ pub fn compile_winws_command(
         "aicode.googleapis.com",
         "antigravity.google",
         "dns.dns-ai.ru",
+        "dns.malw.link",
+        "eu.geohide.ru",
         "accounts.google.com",
         "oauth2.googleapis.com",
     ] {
@@ -230,6 +233,9 @@ pub fn compile_winws_command(
         "26.26.26.0/24",
         "46.29.165.153/32",
         "45.15.184.29/32",
+        "31.58.216.201/32",
+        "147.45.157.50/32",
+        "31.31.207.68/32",
     ] {
         exclude_ips.insert(cidr.to_string());
     }
@@ -277,6 +283,19 @@ pub fn compile_winws_command(
         )?;
     }
 
+    if p.telegram {
+        let prof = load_profile(paths, "telegram")?;
+        merge_profile_into(
+            paths,
+            &prof,
+            &mut active_domains,
+            &mut active_telegram_ipset,
+            &mut exclude_domains,
+            &mut exclude_ips,
+            None,
+        )?;
+    }
+
     if p.custom {
         read_lines_into(&paths.user_domains_path(), &mut active_domains)?;
         read_lines_into(&paths.user_ipset_path(), &mut active_ipset)?;
@@ -287,11 +306,14 @@ pub fn compile_winws_command(
     let active_domains_path = runtime_dir.join("active-domains.txt");
     let active_google_path = runtime_dir.join("active-google.txt");
     let active_ipset_path = runtime_dir.join("active-ipset.txt");
+    let active_telegram_ipset_path = runtime_dir.join("active-telegram-ipset.txt");
     let active_exclude_domains_path = runtime_dir.join("active-exclude-domains.txt");
     let active_exclude_ips_path = runtime_dir.join("active-exclude-ips.txt");
 
     let domain_count = write_non_empty_set(&active_domains_path, &active_domains, DUMMY_DOMAIN)?;
     let google_domain_count = write_non_empty_set(&active_google_path, &active_google, DUMMY_DOMAIN)?;
+    let telegram_ipset_count =
+        write_non_empty_set(&active_telegram_ipset_path, &active_telegram_ipset, DUMMY_CIDR)?;
     let exclude_domain_count =
         write_non_empty_set(&active_exclude_domains_path, &exclude_domains, DUMMY_DOMAIN)?;
     let exclude_ip_count =
@@ -355,8 +377,11 @@ pub fn compile_winws_command(
                 .into_iter()
                 .map(String::from),
         );
-    } else if effective_ipset_mode != IpsetMode::None {
+    } else if effective_ipset_mode != IpsetMode::None || (p.telegram && telegram_ipset_count > 0) {
         tcp_ports.push("8443".to_string());
+    }
+    if p.telegram && telegram_ipset_count > 0 {
+        tcp_ports.push("5222".to_string());
     }
     if let Some(ref r) = game_tcp_range {
         tcp_ports.push(r.clone());
@@ -366,6 +391,10 @@ pub fn compile_winws_command(
     if p.discord && settings.discord.voice_udp_bypass {
         udp_ports.push("19294-19344".to_string());
         udp_ports.push("50000-50100".to_string());
+    }
+    if p.telegram && telegram_ipset_count > 0 {
+        udp_ports.push("596-599".to_string());
+        udp_ports.push("1400".to_string());
     }
     if let Some(ref r) = game_udp_range {
         udp_ports.push(r.clone());
@@ -519,6 +548,40 @@ pub fn compile_winws_command(
         ];
         push_payload_blocks(&mut s, &strategy.domain_tls);
         sections.push(s);
+    }
+
+    // Telegram Data-Center direct MTProto/Fake-TLS & Voice STUN (handshake-only `--out-range=-d10`
+    // strictly scoped to Telegram's official AS62041/AS62014 subnets — +0 ms game ping impact)
+    if p.telegram && telegram_ipset_count > 0 {
+        let mut s_tg_quic = vec![
+            "--name=Telegram Quic".to_string(),
+            "--filter-udp=443".to_string(),
+            format!("--ipset={}", active_telegram_ipset_path.display()),
+            "--import=i".to_string(),
+            "--payload=quic_initial".to_string(),
+        ];
+        push_desync(&mut s_tg_quic, &strategy.ip_quic);
+        sections.push(s_tg_quic);
+
+        let mut s_tg_calls = vec![
+            "--name=Telegram Calls".to_string(),
+            "--filter-udp=596-599,1400".to_string(),
+            format!("--ipset={}", active_telegram_ipset_path.display()),
+            "--import=i".to_string(),
+            "--payload=stun".to_string(),
+        ];
+        push_desync(&mut s_tg_calls, &strategy.discord_voice);
+        sections.push(s_tg_calls);
+
+        let mut s_tg_tls = vec![
+            "--name=Telegram DC TLS".to_string(),
+            "--filter-tcp=80,443,5222,8443".to_string(),
+            format!("--ipset={}", active_telegram_ipset_path.display()),
+            "--import=i".to_string(),
+            "--out-range=-d10".to_string(),
+        ];
+        push_payload_blocks(&mut s_tg_tls, &strategy.ip_tls);
+        sections.push(s_tg_tls);
     }
 
     // IP QUIC & IP TLS (Apex / Cloudflare / AWS / Custom IPSet)
@@ -757,12 +820,29 @@ mod tests {
         assert!(!spec_no_apex.args[0].contains("1024-65535"));
         assert!(!spec_no_apex.args[1].contains("37000-40000"));
 
-        // Verify Antigravity domains and TUN/Fake-IP subnets are always excluded from winws2
+        // Verify Antigravity domains, backup DoH hosts, and TUN/Fake-IP subnets are always excluded from winws2
         let excl_domains = fs::read_to_string(paths.runtime_dir().join("active-exclude-domains.txt")).unwrap();
         assert!(excl_domains.contains("cloudcode-pa.googleapis.com"));
         assert!(excl_domains.contains("dns.dns-ai.ru"));
+        assert!(excl_domains.contains("dns.malw.link"));
+        assert!(excl_domains.contains("eu.geohide.ru"));
         let excl_ips = fs::read_to_string(paths.runtime_dir().join("active-exclude-ips.txt")).unwrap();
         assert!(excl_ips.contains("198.18.0.0/15"));
+        assert!(excl_ips.contains("31.58.216.201/32"));
+
+        // Verify Telegram profile rules exist by default and disappear cleanly when disabled
+        assert!(spec_no_apex.args.iter().any(|a| a == "--name=Telegram DC TLS"));
+        assert!(spec_no_apex.args.iter().any(|a| a == "--name=Telegram Calls"));
+        let tg_ipset = fs::read_to_string(paths.runtime_dir().join("active-telegram-ipset.txt")).unwrap();
+        assert!(tg_ipset.contains("149.154.160.0/20"));
+        assert!(tg_ipset.contains("91.108.4.0/22"));
+
+        let mut no_tg = AppSettings::default();
+        no_tg.profiles.telegram = false;
+        let spec_no_tg = compile_winws_command(&paths, &no_tg, Some("general")).unwrap();
+        assert!(!spec_no_tg.args.iter().any(|a| a == "--name=Telegram DC TLS"));
+        assert!(!spec_no_tg.args.iter().any(|a| a == "--name=Telegram Calls"));
+        assert!(!spec_no_tg.args[0].contains("5222"));
 
         // Disable Discord -> Discord Voice & hosts entries disappear
         let mut no_discord = AppSettings::default();
